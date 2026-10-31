@@ -271,3 +271,16 @@ TEST_CASE("Background service", "[threading][background]") {
     REQUIRE(background == 1);
   }
 }
+
+TEST_CASE("The lane has passed once it is finished", "[background]") {
+  sc::threading::init();
+  // What waitUntilBackgroundFinished promises holds for backgroundPassed too:
+  // a thread of the lane that has no core right after its job must not count.
+  for (int round = 0; round < 2000; ++round) {
+    auto task = sc::threading::spawn([] {});
+    task.get();
+    sc::threading::waitUntilBackgroundFinished();
+    const uint64_t mark = sc::threading::markBackground();
+    REQUIRE(sc::threading::backgroundPassed(mark));
+  }
+}

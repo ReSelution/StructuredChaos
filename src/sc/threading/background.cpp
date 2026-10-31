@@ -119,7 +119,9 @@ namespace sc::threading {
       explicit LaneBusy(LaneSlot &slot) noexcept : m_slot(slot) {}
       LaneBusy(const LaneBusy &) = delete;
       LaneBusy &operator=(const LaneBusy &) = delete;
-      ~LaneBusy() { m_slot.since.store(LANE_IDLE, std::memory_order_release); }
+      ~LaneBusy() { leave(); }
+
+      void leave() noexcept { m_slot.since.store(LANE_IDLE, std::memory_order_release); }
 
       void enter() noexcept {
         m_slot.since.store(laneEpoch.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -198,6 +200,14 @@ namespace sc::threading {
         }
         busy.enter();
         runJob(next, stopThread);
+        // In this order, and only then the job counts as finished when next
+        // goes: whoever saw waitUntilBackgroundFinished return must find
+        // backgroundPassed true. The other way round, a thread that lost its
+        // core in between kept the old resources of a ResourceCache for as
+        // long as it had none, at SCHED_IDLE under load for good: forceLoad
+        // of the tests failed in 19 of 25 runs next to 16 busy threads.
+        next.job = nullptr;
+        busy.leave();
       }
       slot.taken.store(false, std::memory_order_release);
     }

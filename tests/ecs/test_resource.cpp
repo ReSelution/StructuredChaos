@@ -178,11 +178,10 @@ TEST_CASE("ECS Resource Collect", "[ecs][resource]") {
   }
 }
 
-// TODO: fails under CPU load, with or without anything else in the program: 19 of
-// 25 runs with 16 busy threads next to it, 0 of 25 without (lines with
-// Texture::alive, as "3 == 1"). Presumably the old resources wait for the lane,
-// whose threads run at SCHED_IDLE and get no core then; not looked into.
 TEST_CASE("ECS Resource Force Load", "[ecs][resource]") {
+  // A job of an earlier test may still be going away after its get: until it is
+  // gone, the old resources here stay, which the counts below would see.
+  sc::threading::waitUntilBackgroundFinished();
   Texture::alive = 0;
   ResourceCache<Texture> cache;
 
