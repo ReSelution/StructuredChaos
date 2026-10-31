@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <latch>
 #include <memory>
+#include <new>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -1947,5 +1949,407 @@ TEST_CASE("World Loops Go Through The Entities Of A Model, Whatever Happened Bef
       }
     }
     check();
+  }
+}
+
+namespace {
+
+  using AllocatorState = sc::ecs::internal::AllocatorState;
+
+  // Something of everything: entities of the common and of two other areas,
+  // some of them destroyed, on more than one page.
+  struct SavedAllocator {
+    std::vector<Entity> living;
+    std::vector<Entity> destroyed;
+    AllocatorState state;
+  };
+
+  void fillAllocator(Allocator &allocator, SavedAllocator &saved) {
+    for (uint32_t i = 0; i < (2 * PAGE_SIZE) + 10; ++i) {
+      saved.living.push_back(allocator.create());
+    }
+    for (uint32_t i = 0; i < 100; ++i) {
+      saved.living.push_back(allocator.create(Allocator::FIRST_AREA));
+      saved.living.push_back(allocator.create(sc::ecs::rare));
+    }
+    for (size_t i = 0; i < saved.living.size(); i += 3) {
+      allocator.destroy(saved.living[i]);
+      saved.destroyed.push_back(saved.living[i]);
+    }
+    std::erase_if(saved.living, [&](Entity entity) { return !allocator.valid(entity); });
+    allocator.save(saved.state);
+  }
+
+} // namespace
+
+TEST_CASE("a restored allocator knows the same entities", "[ecs][save]") {
+  Allocator from;
+  SavedAllocator saved;
+  fillAllocator(from, saved);
+
+  Allocator to;
+  REQUIRE(to.restore(saved.state));
+  CHECK(to.alive() == saved.living.size());
+  CHECK(to.alive() == from.alive());
+  CHECK(to.pageCount() == from.pageCount());
+  for (uint32_t place = 0; place < from.pageCount(); ++place) {
+    CHECK(to.pageAt(place) == from.pageAt(place));
+    CHECK(to.areaNumberOf(to.pageAt(place) << sc::ecs::PAGE_BITS) ==
+          from.areaNumberOf(from.pageAt(place) << sc::ecs::PAGE_BITS));
+  }
+  CHECK(std::ranges::all_of(saved.living, [&](Entity entity) { return to.valid(entity); }));
+  CHECK(std::ranges::none_of(saved.destroyed, [&](Entity entity) { return to.valid(entity); }));
+}
+
+TEST_CASE("a restored allocator hands out what is free and no living entity", "[ecs][save]") {
+  Allocator from;
+  SavedAllocator saved;
+  fillAllocator(from, saved);
+  Allocator to;
+  REQUIRE(to.restore(saved.state));
+
+  std::unordered_set<uint32_t> taken;
+  for (const Entity entity: saved.living) {
+    taken.insert(sc::ecs::indexOf(entity));
+  }
+  const uint32_t pages = to.pageCount();
+  // All that is free, with no new page: nothing was lost on the way.
+  size_t free = 0;
+  for (const AllocatorState::Area &area: saved.state.areas) {
+    free += area.free.size();
+  }
+  CHECK(free == (size_t{pages} * PAGE_SIZE) - saved.living.size());
+  for (const AllocatorState::Area &area: saved.state.areas) {
+    for (size_t i = 0; i < area.free.size(); ++i) {
+      const Entity entity = to.create(area.number);
+      CHECK(to.valid(entity));
+      CHECK(taken.insert(sc::ecs::indexOf(entity)).second);
+    }
+  }
+  CHECK(to.pageCount() == pages);
+  // The index of a destroyed entity is out again, under a new generation.
+  CHECK(std::ranges::none_of(saved.destroyed, [&](Entity entity) { return to.valid(entity); }));
+  CHECK(to.alive() == size_t{pages} * PAGE_SIZE);
+}
+
+TEST_CASE("a restored allocator goes on with the same next page", "[ecs][save]") {
+  Allocator from;
+  SavedAllocator saved;
+  fillAllocator(from, saved);
+  Allocator to;
+  REQUIRE(to.restore(saved.state));
+  const auto nextPage = [](Allocator &allocator) {
+    const uint32_t pages = allocator.pageCount();
+    while (allocator.pageCount() == pages) {
+      static_cast<void>(allocator.create());
+    }
+    return allocator.pageAt(pages);
+  };
+  CHECK(nextPage(to) == nextPage(from));
+}
+
+TEST_CASE("what the threads of the pool hold is free after a restore", "[ecs][save]") {
+  sc::threading::init();
+  Allocator from;
+  std::vector<std::atomic<uint64_t>> made(20'000);
+  sc::threading::parallelFor(made.size(), 1, [&](size_t first, size_t last) {
+    for (size_t i = first; i < last; ++i) {
+      made[i].store(static_cast<uint64_t>(from.create()), std::memory_order_relaxed);
+    }
+  });
+  AllocatorState state;
+  from.save(state);
+  Allocator to;
+  REQUIRE(to.restore(state));
+  CHECK(to.alive() == made.size());
+  CHECK(std::ranges::all_of(made, [&](const std::atomic<uint64_t> &entity) {
+    return to.valid(Entity{entity.load(std::memory_order_relaxed)});
+  }));
+}
+
+TEST_CASE("an allocator that made nothing restores to one that made nothing", "[ecs][save]") {
+  const Allocator from;
+  AllocatorState state;
+  from.save(state);
+  CHECK(state.pages.empty());
+  CHECK(state.areas.empty());
+  Allocator to;
+  REQUIRE(to.restore(state));
+  CHECK(to.alive() == 0);
+  const Entity entity = to.create();
+  CHECK(to.valid(entity));
+}
+
+TEST_CASE("save reuses a state and leaves nothing of the last one", "[ecs][save]") {
+  Allocator big;
+  SavedAllocator saved;
+  fillAllocator(big, saved);
+  Allocator small;
+  const Entity entity = small.create();
+  small.save(saved.state);
+  CHECK(saved.state.pages.size() == 1);
+  CHECK(saved.state.areas.size() == 1);
+  Allocator to;
+  REQUIRE(to.restore(saved.state));
+  CHECK(to.alive() == 1);
+  CHECK(to.valid(entity));
+}
+
+TEST_CASE("restore into an allocator that was used throws", "[ecs][save]") {
+  Allocator from;
+  SavedAllocator saved;
+  fillAllocator(from, saved);
+  Allocator used;
+  static_cast<void>(used.create());
+  CHECK_THROWS_AS(static_cast<void>(used.restore(saved.state)), std::logic_error);
+}
+
+TEST_CASE("restore says no to a state no allocator can have written", "[ecs][save]") {
+  Allocator from;
+  SavedAllocator saved;
+  fillAllocator(from, saved);
+  AllocatorState state = saved.state;
+  REQUIRE(state.areas.size() >= 2);
+  REQUIRE(state.pages.size() >= 2);
+  REQUIRE(state.areas[0].free.size() >= 2);
+
+  SECTION("more owners than pages") { state.owners.push_back(0); }
+  SECTION("generations missing") { state.generations.pop_back(); }
+  SECTION("a page twice") { state.pages[1] = state.pages[0]; }
+  SECTION("a page past the last") { state.pages[0] = ~uint32_t{0}; }
+  SECTION("a page of an area that is not there") { state.owners[0] = 0xFFF0; }
+  SECTION("an area twice") { state.areas[1].number = state.areas[0].number; }
+  SECTION("an area past the limit") { state.areas.back().number = Allocator::AREA_LIMIT; }
+  SECTION("an area without a page") {
+    state.areas.push_back({.number = state.areas.back().number + 1, .cursor = 0, .free = {}});
+  }
+  SECTION("a cursor past the last page") { state.areas[0].cursor = ~uint32_t{0}; }
+  SECTION("a free index twice") { state.areas[0].free[1] = state.areas[0].free[0]; }
+  SECTION("a free index twice in two areas") { state.areas[1].free.push_back(state.areas[0].free[0]); }
+  SECTION("a free index in no page") { state.areas[0].free[0] = ~uint32_t{0}; }
+  SECTION("a free index in the page of another area") {
+    const auto other = std::ranges::find(state.owners, static_cast<uint16_t>(state.areas[1].number));
+    REQUIRE(other != state.owners.end());
+    const auto place = static_cast<size_t>(other - state.owners.begin());
+    state.areas[0].free[0] = state.pages[place] << sc::ecs::PAGE_BITS;
+  }
+
+  Allocator to;
+  CHECK_FALSE(to.restore(state));
+  // As it was: the state that is right still goes in.
+  CHECK(to.pageCount() == 0);
+  CHECK(to.restore(saved.state));
+}
+
+TEST_CASE("restore says no to pages the allocator would not hand out", "[ecs][save]") {
+  Allocator from;
+  SavedAllocator saved;
+  fillAllocator(from, saved);
+  // One page only: fillAllocator made more of them.
+  Allocator to{0};
+  CHECK_FALSE(to.restore(saved.state));
+}
+
+namespace {
+
+  using PageMask = std::array<uint64_t, sc::ecs::internal::PAGE_WORDS>;
+
+  // Every 3rd slot of the first two words, and one word further on.
+  PageMask sparseMask() {
+    PageMask mask{};
+    mask[0] = 0x9249249249249249;
+    mask[1] = 0x9249249249249249;
+    mask[40] = uint64_t{1} << 63;
+    return mask;
+  }
+
+  template<typename Function>
+  void forSlots(const PageMask &mask, Function &&function) {
+    for (uint32_t word = 0; word < mask.size(); ++word) {
+      for (uint64_t bits = mask[word]; bits != 0; bits &= bits - 1) {
+        function((word * 64) + static_cast<uint32_t>(std::countr_zero(bits)));
+      }
+    }
+  }
+
+  constexpr uint32_t LOADED_PAGE = 7;
+
+} // namespace
+
+TEST_CASE("a column loads a whole page", "[ecs][save]") {
+  World world;
+  auto &column = world.column<Position>();
+  PageMask mask;
+  mask.fill(~uint64_t{0});
+  Position *const values = column.startLoad(LOADED_PAGE, mask);
+  REQUIRE(values != nullptr);
+  for (uint32_t slot = 0; slot < PAGE_SIZE; ++slot) {
+    values[slot] = {.x = static_cast<float>(slot), .y = 1.0f};
+  }
+  column.finishLoad(LOADED_PAGE, mask);
+
+  const auto page = column.page(LOADED_PAGE);
+  REQUIRE(page);
+  CHECK(page.count == PAGE_SIZE);
+  CHECK(page.summary == ~uint64_t{0});
+  CHECK(page.values == values);
+  const uint32_t base = LOADED_PAGE << sc::ecs::PAGE_BITS;
+  CHECK(column.contains(base));
+  CHECK(column.contains(base + PAGE_SIZE - 1));
+  CHECK_FALSE(column.contains(base - 1));
+  CHECK_FALSE(column.contains(base + PAGE_SIZE));
+  CHECK(column.get(base + 100).x == 100.0f);
+}
+
+TEST_CASE("a column loads a page with holes", "[ecs][save]") {
+  World world;
+  auto &column = world.column<Position>();
+  const PageMask mask = sparseMask();
+  Position *const values = column.startLoad(LOADED_PAGE, mask);
+  forSlots(mask, [&](uint32_t slot) { values[slot] = {.x = static_cast<float>(slot), .y = 2.0f}; });
+  column.finishLoad(LOADED_PAGE, mask);
+
+  const auto page = column.page(LOADED_PAGE);
+  REQUIRE(page);
+  CHECK(page.summary == ((uint64_t{1} << 0) | (uint64_t{1} << 1) | (uint64_t{1} << 40)));
+  uint32_t count = 0;
+  forSlots(mask, [&](uint32_t slot) {
+    ++count;
+    CHECK(column.contains((LOADED_PAGE << sc::ecs::PAGE_BITS) + slot));
+    CHECK(page.values[slot].x == static_cast<float>(slot));
+  });
+  CHECK(page.count == count);
+  CHECK_FALSE(column.contains((LOADED_PAGE << sc::ecs::PAGE_BITS) + 1));
+  for (uint32_t word = 0; word < mask.size(); ++word) {
+    CHECK(page.mask[word].load() == mask[word]);
+  }
+}
+
+TEST_CASE("a loaded page takes part in everything else", "[ecs][save]") {
+  sc::threading::init();
+  World world;
+  std::vector<Entity> entities;
+  for (uint32_t i = 0; i < PAGE_SIZE; ++i) {
+    entities.push_back(world.create());
+  }
+  const uint32_t number = sc::ecs::indexOf(entities[0]) >> sc::ecs::PAGE_BITS;
+  auto &column = world.column<Position>();
+  PageMask mask;
+  mask.fill(~uint64_t{0});
+  Position *const values = column.startLoad(number, mask);
+  for (uint32_t slot = 0; slot < PAGE_SIZE; ++slot) {
+    values[slot] = {.x = 1.0f, .y = static_cast<float>(slot)};
+  }
+  column.finishLoad(number, mask);
+
+  SECTION("a loop goes through it") {
+    size_t seen = 0;
+    world.each<Position>([&](const Position &position) {
+      CHECK(position.x == 1.0f);
+      ++seen;
+    });
+    CHECK(seen == PAGE_SIZE);
+  }
+  SECTION("its components can be erased, and the page gives its memory back") {
+    for (const Entity entity: entities) {
+      CHECK(column.erase(entity));
+    }
+    CHECK_FALSE(column.page(number));
+    CHECK(column.spares() == 1);
+    column.trim();
+    CHECK(column.pages() == 0);
+  }
+  SECTION("destroying its entities takes the components along") {
+    world.destroy(entities);
+    CHECK_FALSE(column.page(number));
+  }
+  SECTION("a component can be added again where one was erased") {
+    CHECK(column.erase(entities[5]));
+    CHECK(world.emplace<Position>(entities[5], 9.0f, 9.0f) == Emplaced::Made);
+    CHECK(world.get<Position>(entities[5]).x == 9.0f);
+  }
+}
+
+TEST_CASE("a column loads a page of a component without members", "[ecs][save]") {
+  World world;
+  auto &column = world.column<Tag>();
+  const PageMask mask = sparseMask();
+  CHECK(column.startLoad(LOADED_PAGE, mask) == nullptr);
+  column.finishLoad(LOADED_PAGE, mask);
+  CHECK(column.contains(LOADED_PAGE << sc::ecs::PAGE_BITS));
+  CHECK_FALSE(column.contains((LOADED_PAGE << sc::ecs::PAGE_BITS) + 1));
+}
+
+TEST_CASE("a loaded component that destroys goes with its column", "[ecs][save]") {
+  // A string too long for the small string optimization: ASan finds it if
+  // it stays behind.
+  const std::string text(100, 'x');
+  World world;
+  auto &column = world.column<std::string>();
+  const PageMask mask = sparseMask();
+  std::string *const values = column.startLoad(LOADED_PAGE, mask);
+  forSlots(mask, [&](uint32_t slot) { ::new (static_cast<void *>(values + slot)) std::string(text); });
+  column.finishLoad(LOADED_PAGE, mask);
+  CHECK(column.get(LOADED_PAGE << sc::ecs::PAGE_BITS) == text);
+}
+
+TEST_CASE("an abandoned load leaves the page as it was", "[ecs][save]") {
+  World world;
+  auto &column = world.column<Position>();
+  const PageMask mask = sparseMask();
+  static_cast<void>(column.startLoad(LOADED_PAGE, mask));
+  column.abandonLoad(LOADED_PAGE, mask);
+  CHECK_FALSE(column.page(LOADED_PAGE));
+  CHECK_FALSE(column.contains(LOADED_PAGE << sc::ecs::PAGE_BITS));
+  column.trim();
+  CHECK(column.pages() == 0);
+
+  // And it can be loaded after that.
+  Position *const values = column.startLoad(LOADED_PAGE, mask);
+  forSlots(mask, [&](uint32_t slot) { values[slot] = {.x = 3.0f, .y = 3.0f}; });
+  column.finishLoad(LOADED_PAGE, mask);
+  CHECK(column.page(LOADED_PAGE).summary != 0);
+}
+
+TEST_CASE("loaded components count as changed", "[ecs][save]") {
+  World world;
+  world.trackChanges<Position>();
+  auto &column = world.column<Position>();
+  const uint32_t before = world.tick();
+  world.advanceTick();
+  const PageMask mask = sparseMask();
+  Position *const values = column.startLoad(LOADED_PAGE, mask);
+  forSlots(mask, [&](uint32_t slot) { values[slot] = {}; });
+  column.finishLoad(LOADED_PAGE, mask);
+  // Only the words that have one.
+  CHECK(column.changedWords(LOADED_PAGE, before) == ((uint64_t{1} << 0) | (uint64_t{1} << 1) | (uint64_t{1} << 40)));
+}
+
+TEST_CASE("threads load different pages of a column at the same time", "[ecs][save]") {
+  sc::threading::init();
+  World world;
+  auto &column = world.column<Position>();
+  // Enough of them to share chunks and blocks of headers, and to go past
+  // the size at which a column of Pages::Auto moves to huge pages.
+  constexpr uint32_t PAGES = 1024;
+  PageMask mask;
+  mask.fill(~uint64_t{0});
+  sc::threading::parallelFor(PAGES, 1, [&](size_t first, size_t last) {
+    for (size_t place = first; place < last; ++place) {
+      const auto number = static_cast<uint32_t>(place);
+      Position *const values = column.startLoad(number, mask);
+      for (uint32_t slot = 0; slot < PAGE_SIZE; ++slot) {
+        values[slot] = {.x = static_cast<float>(number), .y = static_cast<float>(slot)};
+      }
+      column.finishLoad(number, mask);
+    }
+  });
+  CHECK(column.pages() == PAGES);
+  for (uint32_t number = 0; number < PAGES; ++number) {
+    const auto page = column.page(number);
+    REQUIRE(page);
+    CHECK(page.count == PAGE_SIZE);
+    CHECK(page.values[17].x == static_cast<float>(number));
+    CHECK(page.values[PAGE_SIZE - 1].y == static_cast<float>(PAGE_SIZE - 1));
   }
 }

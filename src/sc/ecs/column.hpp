@@ -272,6 +272,10 @@ namespace sc::ecs::internal {
     // Only the stashed component goes, after an exception.
     virtual void dropStashed(void *value) noexcept = 0;
 
+    // Whether an entity has the component. Goes through the headers, for what
+    // happens now and then: nothing may add or remove next to it.
+    [[nodiscard]] virtual bool hasComponents() const noexcept = 0;
+
     // Whether the column has onRemove hooks. Set before the column is used.
     bool removeHooked = false;
   };
@@ -846,6 +850,45 @@ namespace sc::ecs::internal {
       forsake(headers()[number], number, count);
     }
 
+    // A whole page at once, for loading a saved world, in three steps as
+    // above: startLoad counts the components of the mask and gives the place
+    // of the values of the page (null for a component without members), where
+    // the value of a slot lies at the slot; once all are made there,
+    // finishLoad gives them the component, and they count as changed, as every
+    // add. If making one throws, the caller destroys those it made and calls
+    // abandonLoad instead.
+    //
+    // The page must have no component and the mask at least one bit, which
+    // whoever reads a file sees to first. No hooks run: what they keep in step
+    // is loaded as well. No other thread may use the page; other threads may
+    // load other pages at the same time.
+    [[nodiscard]] T *startLoad(uint32_t number, std::span<const uint64_t, PAGE_WORDS> mask) {
+      assert(number < PAGE_COUNT);
+      const uint32_t count = countBits(mask);
+      assert(count != 0);
+      Header &header = makeHeader(number);
+      assert(header.count.load(std::memory_order_relaxed) == 0);
+      occupy(header, number, 0, count);
+      return valuesOf(number);
+    }
+
+    void finishLoad(uint32_t number, std::span<const uint64_t, PAGE_WORDS> mask) noexcept {
+      Header &header = headers()[number];
+      uint64_t summary = 0;
+      for (uint32_t word = 0; word < PAGE_WORDS; ++word) {
+        header.mask[word].store(mask[word], std::memory_order_relaxed);
+        summary |= uint64_t{mask[word] != 0} << word;
+      }
+      header.summary.store(summary, std::memory_order_relaxed);
+      if (tracksChanges()) {
+        touchWords(number, summary);
+      }
+    }
+
+    void abandonLoad(uint32_t number, std::span<const uint64_t, PAGE_WORDS> mask) noexcept {
+      forsake(headers()[number], number, countBits(mask));
+    }
+
     // m_hooks is what Edit looks at too, so that inlined into it, one look
     // decides both: with removeHooked here, adding and removing 100K
     // components on all threads through Edit took 127 instead of 108 µs.
@@ -1296,6 +1339,23 @@ namespace sc::ecs::internal {
       return count;
     }
 
+    [[nodiscard]] bool hasComponents() const noexcept override {
+      for (size_t word = 0; word < m_headerBlocks.size(); ++word) {
+        for (uint64_t blocks = m_headerBlocks[word].load(std::memory_order_relaxed); blocks != 0;
+             blocks &= blocks - 1) {
+          const size_t block = (word * 64) + static_cast<size_t>(std::countr_zero(blocks));
+          const auto first = static_cast<uint32_t>(block * HEADER_BLOCK_PAGES);
+          const auto end = static_cast<uint32_t>(std::min(first + size_t{HEADER_BLOCK_PAGES}, PAGE_COUNT));
+          for (uint32_t number = first; number < end; ++number) {
+            if (headers()[number].count.load(std::memory_order_relaxed) != 0) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    }
+
     // Where the headers are, see ColumnPages. They stay where they are for as
     // long as the column exists.
     [[nodiscard]] ColumnPages headerPages() const noexcept {
@@ -1371,6 +1431,14 @@ namespace sc::ecs::internal {
     // At least a byte: a column of a component without members has no
     // chunks.
     static constexpr size_t CHUNK_TABLE_BYTES = std::max<size_t>(CHUNK_COUNT * sizeof(Chunk), 1);
+
+    [[nodiscard]] static uint32_t countBits(std::span<const uint64_t, PAGE_WORDS> mask) noexcept {
+      uint32_t count = 0;
+      for (const uint64_t word: mask) {
+        count += static_cast<uint32_t>(std::popcount(word));
+      }
+      return count;
+    }
 
     [[nodiscard]] static bool has(const Header &header, uint32_t slot) noexcept {
       return ((header.mask[slot / 64].load(std::memory_order_relaxed) >> (slot % 64)) & 1u) != 0;

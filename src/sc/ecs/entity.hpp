@@ -77,6 +77,30 @@ namespace sc::ecs {
 
 namespace sc::ecs::internal {
 
+  // What an EntityAllocator knows, independent of the threads that used it,
+  // see EntityAllocator::save and restore.
+  struct AllocatorState {
+    // An area that has pages. One without pages has nothing to keep: its
+    // cursor is still where it started, and it is made again with its first
+    // entity.
+    struct Area {
+      uint32_t number = 0;
+      // The page it looks at first for its next one.
+      uint32_t cursor = 0;
+      // Handed out next from the back, as those of a chunk: what destroy gave
+      // back, then what threads held and never handed out.
+      std::vector<uint32_t> free;
+    };
+
+    // Every page in the order it was handed out, and its area.
+    std::vector<uint32_t> pages;
+    std::vector<uint16_t> owners;
+    // PAGE_SIZE for every page, in the order of pages.
+    std::vector<uint32_t> generations;
+    // By number.
+    std::vector<Area> areas;
+  };
+
   // Hands out entities and knows which ones exist.
   //
   // The indices come a page at a time from areas: every set of components
@@ -264,6 +288,14 @@ namespace sc::ecs::internal {
           std::ranges::copy(indices.first(count), chunk.indices + offset);
           indices = indices.subspan(count);
           place += count;
+        }
+      }
+
+      // The indices of size, oldest first.
+      void appendTo(std::vector<uint32_t> &out) const {
+        const auto count = static_cast<size_t>(std::max<int64_t>(left.load(std::memory_order_acquire), 0));
+        for (size_t i = 0; i < count; ++i) {
+          out.insert(out.end(), chunks[i]->indices, chunks[i]->indices + chunks[i]->count);
         }
       }
 
@@ -645,6 +677,86 @@ namespace sc::ecs::internal {
       return count;
     }
 
+    // Writes down what the allocator knows, into the vectors of a state used
+    // before if it is given one. What threads hold and have not handed out,
+    // of a chunk or of a page, counts as free: the threads of a later run are
+    // others. Afterwards alive of a restored allocator is alive of this one.
+    // Nothing may create or destroy next to it, as next to alive.
+    void save(AllocatorState &state) const {
+      const uint32_t pages = pageCount();
+      const uint32_t areas = m_areaCount.load(std::memory_order_acquire);
+      state.pages.resize(pages);
+      state.owners.resize(pages);
+      state.generations.resize(size_t{pages} * PAGE_SIZE);
+      std::vector<bool> owning(areas, false);
+      for (uint32_t place = 0; place < pages; ++place) {
+        const uint32_t page = pageAt(place);
+        const uint32_t area = areaNumberOf(page << PAGE_BITS);
+        state.pages[place] = page;
+        state.owners[place] = static_cast<uint16_t>(area);
+        owning[area] = true;
+        std::copy_n(generation(page << PAGE_BITS), PAGE_SIZE, state.generations.data() + (size_t{place} * PAGE_SIZE));
+      }
+      size_t kept = 0;
+      for (uint32_t number = 0; number < areas; ++number) {
+        if (!owning[number]) {
+          continue;
+        }
+        if (kept == state.areas.size()) {
+          state.areas.emplace_back();
+        }
+        AllocatorState::Area &out = state.areas[kept++];
+        const Area &in = *areaTable()[number].load(std::memory_order_acquire);
+        out.number = number;
+        out.cursor = in.cursor;
+        out.free.clear();
+        in.free.appendTo(out.free);
+        for (const Share &share: in.shares) {
+          if (share.left != 0) {
+            out.free.insert(out.free.end(), share.chunk->indices, share.chunk->indices + share.left);
+          }
+          for (uint32_t index = share.next; index != share.end; ++index) {
+            out.free.push_back(index);
+          }
+        }
+      }
+      state.areas.resize(kept);
+    }
+
+    // Takes on a state in an allocator that has handed out nothing yet, which
+    // std::logic_error says otherwise. A state may come out of a file: false
+    // for one no allocator can have written (see restorable), with the
+    // allocator as it was. What it costs stays in proportion to the state: an
+    // area must own a page, so that a small state cannot ask for many of them.
+    [[nodiscard]] bool restore(const AllocatorState &state) {
+      if (pageCount() != 0 || m_areaCount.load(std::memory_order_relaxed) != COMMON_AREA + 1) {
+        throw std::logic_error("sc::ecs: restore into an allocator that was used");
+      }
+      if (!restorable(state)) {
+        return false;
+      }
+      for (const AllocatorState::Area &from: state.areas) {
+        Area &into = area(from.number);
+        into.cursor = from.cursor;
+        into.free.open();
+        for (const uint32_t index: from.free) {
+          into.free.add(index);
+        }
+        into.free.close();
+      }
+      const std::scoped_lock lock{m_pageMutex};
+      for (size_t place = 0; place < state.pages.size(); ++place) {
+        const uint32_t page = state.pages[place];
+        const uint32_t first = page << PAGE_BITS;
+        makeBlock(first);
+        std::copy_n(state.generations.data() + (place * PAGE_SIZE), PAGE_SIZE, generation(first));
+        order()[place] = page;
+        owners()[page].store(static_cast<uint16_t>(state.owners[place] + 1), std::memory_order_release);
+      }
+      m_pageCount.store(static_cast<uint32_t>(state.pages.size()), std::memory_order_release);
+      return true;
+    }
+
     // destroyMany in two halves, for threads that take a page of entities
     // each: kill ends the entity if it exists, without giving its index back,
     // which giveMany does afterwards for all of them on one thread. kill only
@@ -739,6 +851,73 @@ namespace sc::ecs::internal {
     }
 
   private:
+    // Whether a state fits this allocator and holds together: the sizes agree,
+    // pages and free indices are there once each, an area is there once and
+    // owns a page, a page belongs to an area that is there, and a free index
+    // lies in a page of its area.
+    [[nodiscard]] bool restorable(const AllocatorState &state) const {
+      if (state.pages.size() > m_pageLimit || state.owners.size() != state.pages.size() ||
+          state.generations.size() != state.pages.size() * PAGE_SIZE) {
+        return false;
+      }
+      // First: the search for the area of a page needs them sorted.
+      size_t freeCount = 0;
+      for (size_t i = 0; i < state.areas.size(); ++i) {
+        const AllocatorState::Area &area = state.areas[i];
+        if (area.number >= AREA_LIMIT || (i != 0 && area.number <= state.areas[i - 1].number) ||
+            area.cursor >= m_pageLimit || area.free.size() > state.pages.size() * PAGE_SIZE) {
+          return false;
+        }
+        freeCount += area.free.size();
+      }
+      if (freeCount > state.pages.size() * PAGE_SIZE) {
+        return false;
+      }
+      std::vector<std::pair<uint32_t, uint16_t>> pages(state.pages.size());
+      for (size_t place = 0; place < pages.size(); ++place) {
+        if (state.pages[place] >= m_pageLimit) {
+          return false;
+        }
+        pages[place] = {state.pages[place], state.owners[place]};
+      }
+      std::ranges::sort(pages);
+      if (std::ranges::adjacent_find(pages, {}, [](const auto &page) { return page.first; }) != pages.end()) {
+        return false;
+      }
+      // Whether an area owns a page, at its place in the areas.
+      std::vector<bool> owning(state.areas.size(), false);
+      for (const auto &[page, owner]: pages) {
+        const auto found = std::ranges::lower_bound(state.areas, uint32_t{owner}, {}, &AllocatorState::Area::number);
+        if (found == state.areas.end() || found->number != owner) {
+          return false;
+        }
+        owning[static_cast<size_t>(found - state.areas.begin())] = true;
+      }
+      if (!std::ranges::all_of(owning, [](bool owns) { return owns; })) {
+        return false;
+      }
+      std::vector<uint32_t> indices;
+      indices.reserve(freeCount);
+      for (const AllocatorState::Area &area: state.areas) {
+        // The indices of a page mostly come together: one search for each of
+        // them would be the most of this.
+        uint32_t lastPage = ~uint32_t{0};
+        for (const uint32_t index: area.free) {
+          const uint32_t page = index >> PAGE_BITS;
+          if (page != lastPage) {
+            const auto found = std::ranges::lower_bound(pages, page, {}, [](const auto &each) { return each.first; });
+            if (found == pages.end() || found->first != page || found->second != area.number) {
+              return false;
+            }
+            lastPage = page;
+          }
+          indices.push_back(index);
+        }
+      }
+      std::ranges::sort(indices);
+      return std::ranges::adjacent_find(indices) == indices.end();
+    }
+
     [[nodiscard]] std::atomic<uint32_t *> *blocks() const noexcept {
       return reinterpret_cast<std::atomic<uint32_t *> *>(m_reserved);
     }
