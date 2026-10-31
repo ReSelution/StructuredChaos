@@ -59,6 +59,9 @@ namespace {
   struct Unnamed {
     int32_t value;
   };
+  struct GameClock {
+    double seconds = 0.0;
+  };
 
   std::vector<std::byte> save(World &world, const SaveSchema &schema,
                               const sc::io::Codec &codec = sc::io::defaultCodec()) {
@@ -200,6 +203,146 @@ TEST_CASE("a failure names the component", "[ecs][save]") {
     CHECK(loaded.error() == LoadError::Damaged);
     CHECK(loaded.error().name == "test/health");
   }
+}
+
+TEST_CASE("global values go into a save", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.global<GameClock>("test/clock", 1);
+  World from;
+  from.setGlobal<GameClock>(12.5);
+  const std::vector<std::byte> image = save(from, schema);
+
+  SECTION("and come back") {
+    World to;
+    REQUIRE(loadWorld(to, schema, image).has_value());
+    CHECK(to.global<GameClock>().seconds == 12.5);
+  }
+  SECTION("assigned to what the world has, which stays where it is") {
+    World to;
+    const GameClock &place = to.setGlobal<GameClock>(1.0);
+    REQUIRE(loadWorld(to, schema, image).has_value());
+    CHECK(&to.global<GameClock>() == &place);
+    CHECK(place.seconds == 12.5);
+  }
+  SECTION("a world keeps its own if the save has none") {
+    World none;
+    const std::vector<std::byte> empty = save(none, schema);
+    World to;
+    to.setGlobal<GameClock>(1.0);
+    REQUIRE(loadWorld(to, schema, empty).has_value());
+    CHECK(to.global<GameClock>().seconds == 1.0);
+  }
+  SECTION("with every snapshot, also SaveCopy::Changed") {
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    REQUIRE(saver.snapshot(from, sc::ecs::SaveCopy::Changed));
+    from.global<GameClock>().seconds = 20.0;
+    REQUIRE(saver.snapshot(from, sc::ecs::SaveCopy::Changed));
+    CHECK(saver.copiedBytes() == 0);
+    std::vector<std::byte> second(saver.maxImageBytes());
+    second.resize(saver.writeTo(second));
+    World to;
+    REQUIRE(loadWorld(to, schema, second).has_value());
+    CHECK(to.global<GameClock>().seconds == 20.0);
+  }
+  SECTION("not with a schema that does not name them") {
+    const SaveSchema none;
+    World to;
+    const auto loaded = loadWorld(to, none, image);
+    CHECK(loaded.error() == LoadError::UnknownComponent);
+    CHECK(loaded.error().name == "test/clock");
+  }
+  SECTION("left out with dropOnLoad") {
+    SaveSchema dropping;
+    dropping.dropOnLoad("test/clock");
+    World to;
+    REQUIRE(loadWorld(to, dropping, image).has_value());
+    CHECK(to.tryGlobal<GameClock>() == nullptr);
+  }
+  SECTION("not of another version") {
+    SaveSchema later;
+    later.global<GameClock>("test/clock", 2);
+    World to;
+    const auto loaded = loadWorld(to, later, image);
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().name == "test/clock");
+  }
+  SECTION("not of another size") {
+    SaveSchema other;
+    other.global<Health>("test/clock", 1);
+    World to;
+    CHECK(loadWorld(to, other, image).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("read as an older version by functions") {
+    SaveSchema later;
+    later.global<std::string>(
+        "test/clock", 2, [](const std::string &text, sc::ecs::SaveWriter &writer) { writer.putString(text); },
+        [](sc::ecs::SaveReader &reader) {
+          return reader.version() == 1 ? std::to_string(static_cast<int>(reader.get<GameClock>().seconds * 2))
+                                       : reader.getString();
+        });
+    World to;
+    REQUIRE(loadWorld(to, later, image).has_value());
+    CHECK(to.global<std::string>() == "25");
+    World again;
+    REQUIRE(loadWorld(again, later, save(to, later)).has_value());
+    CHECK(again.global<std::string>() == "25");
+  }
+  SECTION("a read function that fails is damage") {
+    SaveSchema failing;
+    failing.global<GameClock>(
+        "test/clock", 1, [](const GameClock &, sc::ecs::SaveWriter &) {},
+        [](sc::ecs::SaveReader &) -> GameClock { throw std::runtime_error("test"); });
+    World to;
+    const auto loaded = loadWorld(to, failing, image);
+    CHECK(loaded.error() == LoadError::Damaged);
+    CHECK(loaded.error().name == "test/clock");
+  }
+}
+
+TEST_CASE("a list of entities in a global value loses those left out", "[ecs][save]") {
+  sc::threading::init();
+  using Squad = std::vector<Entity>;
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  schema.skipEntitiesWith<Temporary>();
+  schema.global<Squad>(
+      "test/squad", 1, [](const Squad &squad, sc::ecs::SaveWriter &writer) { writer.putEntities(squad); },
+      [](sc::ecs::SaveReader &reader) { return reader.getEntities(); });
+  World from;
+  const Entity kept = from.create();
+  from.emplace<Position>(kept, 1.0f, 1.0f);
+  const Entity gone = from.create();
+  from.emplace<Temporary>(gone);
+  from.setGlobal<Squad>(Squad{gone, kept, gone});
+  World to;
+  REQUIRE(loadWorld(to, schema, save(from, schema)).has_value());
+  CHECK(to.global<Squad>() == Squad{kept});
+}
+
+TEST_CASE("a global value the schema does not name stops a snapshot", "[ecs][save]") {
+  SaveSchema schema;
+  World world;
+  world.setGlobal<GameClock>(1.0);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  CHECK_THROWS_WITH(saver.snapshot(world), Catch::Matchers::ContainsSubstring("GameClock"));
+  schema.skipGlobal<GameClock>();
+  CHECK(saver.snapshot(world));
+}
+
+TEST_CASE("a schema refuses a global value twice", "[ecs][save]") {
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  schema.global<GameClock>("test/clock", 1);
+  schema.skipGlobal<Health>();
+  CHECK_THROWS_AS(schema.global<GameClock>("test/other", 1), std::logic_error);
+  CHECK_THROWS_AS(schema.global<Target>("test/clock", 1), std::logic_error);
+  CHECK_THROWS_AS(schema.global<Target>("test/position", 1), std::logic_error);
+  CHECK_THROWS_AS(schema.global<Health>("test/health", 1), std::logic_error);
+  CHECK_THROWS_AS(schema.global<Target>("", 1), std::logic_error);
+  CHECK_THROWS_AS(schema.skipGlobal<GameClock>(), std::logic_error);
+  CHECK_THROWS_AS(schema.dropOnLoad("test/clock"), std::logic_error);
+  CHECK_THROWS_AS(schema.bytes<Health>("test/clock", 1), std::logic_error);
 }
 
 TEST_CASE("an empty world saves and loads", "[ecs][save]") {
@@ -583,6 +726,8 @@ namespace {
     uint32_t flags = sc::ecs::internal::FRAME_FULL;
     uint64_t valueBytes = sizeof(Health);
     uint64_t pageCountAsked = 1;
+    uint64_t globalCount = 0;
+    std::vector<std::byte> globals;
 
     [[nodiscard]] std::vector<std::byte> image() const {
       Forged forged;
@@ -618,6 +763,8 @@ namespace {
         writer.put<uint64_t>(raw);
         writer.put<uint64_t>(hash);
       }
+      writer.put<uint64_t>(globalCount);
+      writer.putBytes(globals);
       return forged.image();
     }
   };
@@ -646,6 +793,41 @@ TEST_CASE("a save made on purpose with right checksums is refused", "[ecs][save]
   SECTION("a flag nobody knows") { forged.flags = 0x80; }
   SECTION("a page count far beyond what is there") { forged.pageCountAsked = uint64_t{1} << 40; }
   CHECK(loadOf(forged).error() == LoadError::Damaged);
+}
+
+TEST_CASE("global values in a save made on purpose are refused", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Health>("test/health", 1);
+  schema.global<GameClock>("test/clock", 1);
+  ForgedSave forged;
+  const auto add = [&](uint64_t rawAsked) {
+    const std::string name = "test/clock";
+    sc::ecs::internal::MetaWriter writer{forged.globals};
+    writer.put<uint64_t>(name.size());
+    writer.putBytes(std::as_bytes(std::span{name}));
+    writer.put<uint32_t>(1);
+    writer.put<uint64_t>(rawAsked);
+    const GameClock clock{};
+    if (rawAsked == sizeof(GameClock)) {
+      writer.putBytes(std::as_bytes(std::span{&clock, 1}));
+    }
+    ++forged.globalCount;
+  };
+  World to;
+  SECTION("the same one twice") {
+    add(sizeof(GameClock));
+    add(sizeof(GameClock));
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
+  }
+  SECTION("bytes past the end") {
+    add(uint64_t{1} << 40);
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
+  }
+  SECTION("more of them than there are") {
+    forged.globalCount = uint64_t{1} << 40;
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
+  }
 }
 
 TEST_CASE("a save of a codec not given is refused by frame", "[ecs][save]") {
@@ -1441,6 +1623,14 @@ TEST_CASE("a relation comes back with its lists in their order", "[ecs][save]") 
   to.destroy(owner);
   CHECK_FALSE(to.valid(another));
   CHECK_FALSE(to.valid(weapons[1]));
+}
+
+TEST_CASE("relate alone asks nothing of a schema", "[ecs][save]") {
+  const SaveSchema schema;
+  World world;
+  sc::ecs::relate<Weapon>(world, sc::ecs::Cascade::Destroy);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  CHECK(saver.snapshot(world));
 }
 
 TEST_CASE("a relation of entities that are left out", "[ecs][save]") {

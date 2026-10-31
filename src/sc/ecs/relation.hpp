@@ -75,7 +75,7 @@ namespace sc::ecs::internal {
 
   // Marks a world that relate was called for with the kind.
   template<typename Kind>
-  struct Relating {};
+  struct Relating : NotSavedGlobal {};
 
 } // namespace sc::ecs::internal
 

@@ -487,6 +487,10 @@ namespace sc::ecs::internal {
   inline std::atomic<size_t> nextGlobalIndex{0};
   inline std::atomic<uint64_t> nextWorldId{1};
 
+  // Base of a global value that only marks how a world was set up, which whoever
+  // loads a save does again: a save does not ask about it.
+  struct NotSavedGlobal {};
+
   // A number for every type of global value (World::setGlobal), the same in
   // all worlds and apart from the component types: where a world keeps the
   // value, and what the scheduler tells the globals of two systems apart by.
@@ -1385,6 +1389,7 @@ namespace sc::ecs {
       const size_t index = internal::globalIndex<T>();
       if (index >= m_globals.size()) {
         m_globals.resize(index + 1);
+        m_globalNames.resize(index + 1);
       }
       std::shared_ptr<void> &held = m_globals[index];
       if (held != nullptr) {
@@ -1393,6 +1398,9 @@ namespace sc::ecs {
         return value;
       }
       held = std::make_shared<T>(std::forward<Args>(args)...);
+      if constexpr (!std::is_base_of_v<internal::NotSavedGlobal, T>) {
+        m_globalNames[index] = internal::typeName<T>();
+      }
       return *static_cast<T *>(held.get());
     }
 
@@ -1420,6 +1428,11 @@ namespace sc::ecs {
     [[nodiscard]] const T *tryGlobal() const noexcept {
       return const_cast<World *>(this)->tryGlobal<T>();
     }
+
+    // The types of global values by internal::globalIndex, for what goes
+    // through all of them, as a save: empty where the world has none, or one
+    // that is an internal::NotSavedGlobal.
+    [[nodiscard]] std::span<const std::string_view> globalNames() const noexcept { return m_globalNames; }
 
     // Calls the hook with every entity that gets the component, and the
     // component, right after it got it, on the thread that gave it, and so
@@ -2039,6 +2052,7 @@ namespace sc::ecs {
     // The global values, at internal::globalIndex; null for a type the world
     // has none of.
     std::vector<std::shared_ptr<void>> m_globals;
+    std::vector<std::string_view> m_globalNames;
     std::vector<internal::HookAccess> m_hookAccess;
     uint64_t m_hookVersion = 0;
     // The columns with onRemove hooks.

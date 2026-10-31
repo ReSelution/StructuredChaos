@@ -42,6 +42,8 @@
 //   schema.bytes<Position>("game/position", 1);
 //   schema.skip<Particle>();
 //   schema.skipEntitiesWith<Temporary>();
+//   schema.global<GameTime>("game/time", 1);
+//   schema.skipGlobal<Input>();
 //
 //   WorldSaver saver{schema, sc::io::defaultCodec()};
 //   if (saver.snapshot(world)) {                 // at a schedule point: all that blocks
@@ -66,6 +68,9 @@ namespace sc::ecs::internal {
 
   template<typename T>
   class TypedColumn;
+
+  template<typename T>
+  class TypedGlobal;
 
 } // namespace sc::ecs::internal
 
@@ -136,6 +141,8 @@ namespace sc::ecs {
     friend class WorldSaver;
     template<typename T>
     friend class internal::TypedColumn;
+    template<typename T>
+    friend class internal::TypedGlobal;
 
     SaveWriter(std::vector<std::byte> &out, std::vector<uint64_t> &lists) : m_out(out), m_lists(lists) {}
 
@@ -199,6 +206,8 @@ namespace sc::ecs {
   private:
     template<typename T>
     friend class internal::TypedColumn;
+    template<typename T>
+    friend class internal::TypedGlobal;
 
     [[nodiscard]] bool leftOver() const noexcept { return !m_left.empty(); }
 
@@ -323,6 +332,15 @@ namespace sc::ecs::internal {
         return false;
       }
       text.assign(reinterpret_cast<const char *>(m_left.data()), static_cast<size_t>(size));
+      m_left = m_left.subspan(static_cast<size_t>(size));
+      return true;
+    }
+
+    [[nodiscard]] bool getBytes(std::span<const std::byte> &bytes, uint64_t size) noexcept {
+      if (size > m_left.size()) {
+        return false;
+      }
+      bytes = m_left.first(static_cast<size_t>(size));
       m_left = m_left.subspan(static_cast<size_t>(size));
       return true;
     }
@@ -632,13 +650,66 @@ namespace sc::ecs::internal {
     }
   };
 
+  // What the schema knows about a global value of the world.
+  class SavedGlobal {
+  public:
+    SavedGlobal() = default;
+    SavedGlobal(const SavedGlobal &) = delete;
+    SavedGlobal &operator=(const SavedGlobal &) = delete;
+    virtual ~SavedGlobal() = default;
+
+    [[nodiscard]] virtual size_t index() const = 0;
+    // What its write function writes into the blob of the page, the lists as
+    // for a component. False if the world has no such value.
+    [[nodiscard]] virtual bool save(World &world, PageCopy &copy) const = 0;
+    // False if the read function found it damaged or left bytes over.
+    [[nodiscard]] virtual bool load(World &world, std::span<const std::byte> raw, uint32_t version) const = 0;
+
+    std::string name;
+    uint32_t version = 0;
+    // Saved as its bytes, of so many; 0 goes through the functions of its
+    // own, which read older versions.
+    uint64_t valueBytes = 0;
+  };
+
+  template<typename T>
+  class TypedGlobal final : public SavedGlobal {
+  public:
+    [[nodiscard]] size_t index() const override { return globalIndex<T>(); }
+
+    [[nodiscard]] bool save(World &world, PageCopy &copy) const override {
+      copy.blob.clear();
+      copy.lists.clear();
+      const T *const value = std::as_const(world).template tryGlobal<T>();
+      if (value == nullptr) {
+        return false;
+      }
+      SaveWriter writer{copy.blob, copy.lists};
+      write(*value, writer);
+      return true;
+    }
+
+    [[nodiscard]] bool load(World &world, std::span<const std::byte> raw, uint32_t saved) const override {
+      SaveReader reader{raw, saved};
+      T value = read(reader);
+      if (reader.failed() || reader.leftOver()) {
+        return false;
+      }
+      world.template setGlobal<T>(std::move(value));
+      return true;
+    }
+
+    std::function<void(const T &, SaveWriter &)> write;
+    std::function<T(SaveReader &)> read;
+  };
+
 } // namespace sc::ecs::internal
 
 namespace sc::ecs {
 
   // What a save holds of a world, and how a save is read back. A component with
-  // entities that the schema does not name makes WorldSaver::snapshot throw:
-  // better than a save that quietly lacks it.
+  // entities or a global value that the schema does not name makes
+  // WorldSaver::snapshot throw: better than a save that quietly lacks it.
   //
   // Used by a saver and by loadWorld without changing it. Its test functions
   // may be called from another thread than the one of the snapshot, see each.
@@ -788,8 +859,45 @@ namespace sc::ecs {
       found.skipped = true;
     }
 
+    // The global value of the world of type T (World::setGlobal) goes into a
+    // save as its bytes, with the same promises as bytes. After loading the
+    // world has it, or the value it had is assigned; if the save has none, the
+    // world keeps what it has. A handle in it is invalid after loading if its
+    // entity was left out. Another version or size is LoadError::ComponentMismatch:
+    // the form with functions reads older ones.
+    template<typename T>
+    void global(std::string name, uint32_t version) {
+      static_assert(std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T>,
+                    "sc::ecs: a global value saved as bytes must be trivially copyable and default constructible");
+      addGlobal<T>(
+          std::move(name), version, sizeof(T), [](const T &value, SaveWriter &writer) { writer.put(value); },
+          [](SaveReader &reader) { return reader.get<T>(); });
+    }
+
+    // The same through functions, as custom, except that read runs on the
+    // thread of loadWorld and write for the value every snapshot. Takes over a
+    // save of the form with bytes, whose read gets the bytes of the old T.
+    template<typename T, typename Write, typename Read>
+    void global(std::string name, uint32_t version, Write write, Read read) {
+      static_assert(std::is_invocable_v<Write &, const T &, SaveWriter &>);
+      static_assert(std::is_invocable_r_v<T, Read &, SaveReader &>);
+      addGlobal<T>(std::move(name), version, 0, std::move(write), std::move(read));
+    }
+
+    // The global value of type T never goes into a save: what is made anew
+    // each run, such as the input.
+    template<typename T>
+    void skipGlobal() {
+      const size_t index = internal::globalIndex<T>();
+      if (findGlobalIndex(index)) {
+        throw std::logic_error("sc::ecs: a global value both saved and skipped by a SaveSchema");
+      }
+      m_skippedGlobals.push_back(index);
+    }
+
     // A component of this name in a save is left out when it is loaded, so
-    // that a type may leave the game without making old saves useless.
+    // that a type may leave the game without making old saves useless. The
+    // same for a global value.
     void dropOnLoad(std::string name) {
       if (hasName(name)) {
         throw std::logic_error("sc::ecs: a name both saved and dropped by a SaveSchema");
@@ -853,6 +961,31 @@ namespace sc::ecs {
       return *m_entries.back();
     }
 
+    template<typename T, typename Write, typename Read>
+    void addGlobal(std::string name, uint32_t version, uint64_t valueBytes, Write write, Read read) {
+      const size_t index = internal::globalIndex<T>();
+      if (name.empty() || m_dropped.contains(name) || hasName(name) || findGlobalIndex(index) ||
+          std::ranges::contains(m_skippedGlobals, index)) {
+        throw std::logic_error("sc::ecs: a global value or name twice in a SaveSchema");
+      }
+      auto global = std::make_unique<internal::TypedGlobal<T>>();
+      global->name = std::move(name);
+      global->version = version;
+      global->valueBytes = valueBytes;
+      global->write = std::move(write);
+      global->read = std::move(read);
+      m_globals.push_back(std::move(global));
+    }
+
+    [[nodiscard]] bool findGlobalIndex(size_t index) const {
+      return std::ranges::any_of(m_globals, [&](const auto &each) { return each->index() == index; });
+    }
+
+    [[nodiscard]] const internal::SavedGlobal *findGlobal(std::string_view name) const {
+      const auto found = std::ranges::find_if(m_globals, [&](const auto &each) { return each->name == name; });
+      return found != m_globals.end() ? found->get() : nullptr;
+    }
+
     template<typename T, typename Function>
     static internal::PageTest makeTest(Function function) {
       return [function = std::move(function)](const internal::PageCopy &page, uint32_t first,
@@ -870,7 +1003,8 @@ namespace sc::ecs {
     }
 
     [[nodiscard]] bool hasName(std::string_view name) const {
-      return std::ranges::any_of(m_entries, [&](const auto &each) { return each->name == name; });
+      return findGlobal(name) != nullptr ||
+             std::ranges::any_of(m_entries, [&](const auto &each) { return each->name == name; });
     }
 
     [[nodiscard]] const internal::SavedColumn *findName(std::string_view name) const {
@@ -886,6 +1020,8 @@ namespace sc::ecs {
     std::vector<internal::SavedColumn *> m_entitiesWith;
     std::vector<EntityTest> m_entityTests;
     std::vector<std::function<bool(Entity)>> m_livingTests;
+    std::vector<std::unique_ptr<internal::SavedGlobal>> m_globals;
+    std::vector<size_t> m_skippedGlobals;
     ankerl::unordered_dense::set<std::string> m_dropped;
   };
 
@@ -1219,6 +1355,10 @@ namespace sc::ecs {
       // What is written from here on has a later tick.
       m_since = world.advanceTick() - 1;
       m_worldId = world.id();
+      m_globalCopies.resize(m_schema.m_globals.size());
+      for (size_t i = 0; i < m_globalCopies.size(); ++i) {
+        m_globalCopies[i].held = m_schema.m_globals[i]->save(world, m_globalCopies[i].page);
+      }
       m_dropped.assign(m_numbers.size(), internal::PageMask{});
       runLivingTests();
     }
@@ -1295,6 +1435,7 @@ namespace sc::ecs {
           writer.putAll<uint64_t>(job.page->saved);
         }
       }
+      writeGlobals(writer);
 
       const size_t metaOffset = at;
       size_t metaPacked = m_codec.pack(meta, out.subspan(at));
@@ -1350,7 +1491,16 @@ namespace sc::ecs {
       }
       for (const internal::ColumnBase *const column: world.columns()) {
         if (std::ranges::find(named, column) == named.end() && column->hasComponents()) {
-          throw std::logic_error("sc::ecs: a component with entities that the SaveSchema does not name");
+          throw std::logic_error("sc::ecs: a component with entities that the SaveSchema does not name: " +
+                                 std::string{column->typeName()});
+        }
+      }
+      const std::span<const std::string_view> globals = world.globalNames();
+      for (size_t index = 0; index < globals.size(); ++index) {
+        if (!globals[index].empty() && !m_schema.findGlobalIndex(index) &&
+            !std::ranges::contains(m_schema.m_skippedGlobals, index)) {
+          throw std::logic_error("sc::ecs: a global value that the SaveSchema does not name: " +
+                                 std::string{globals[index]});
         }
       }
     }
@@ -1512,7 +1662,44 @@ namespace sc::ecs {
           bytes += m_copies[i].size() * (FRAME_BYTES + sizeof(internal::PageMask));
         }
       }
+      bytes += sizeof(uint64_t);
+      for (size_t i = 0; i < m_globalCopies.size(); ++i) {
+        // A list only gets shorter on the way.
+        bytes += (sizeof(uint64_t) * 2) + sizeof(uint32_t) + m_schema.m_globals[i]->name.size() +
+                 m_globalCopies[i].page.blob.size();
+      }
       return bytes;
+    }
+
+    void writeGlobals(internal::MetaWriter &writer) const {
+      const auto held = std::ranges::count_if(m_globalCopies, &GlobalCopy::held);
+      writer.put<uint64_t>(static_cast<uint64_t>(held));
+      std::vector<std::byte> gathered;
+      for (size_t i = 0; i < m_globalCopies.size(); ++i) {
+        if (!m_globalCopies[i].held) {
+          continue;
+        }
+        const internal::SavedGlobal &global = *m_schema.m_globals[i];
+        gatherGlobal(m_globalCopies[i].page, gathered);
+        writer.put<uint64_t>(global.name.size());
+        writer.putBytes(std::as_bytes(std::span{global.name}));
+        writer.put<uint32_t>(global.version);
+        writer.put<uint64_t>(gathered.size());
+        writer.putBytes(gathered);
+      }
+    }
+
+    // What the write function wrote, with what is left out taken out of its
+    // lists.
+    void gatherGlobal(const internal::PageCopy &page, std::vector<std::byte> &to) const {
+      to.clear();
+      uint64_t from = 0;
+      for (const uint64_t at: page.lists) {
+        to.insert(to.end(), page.blob.begin() + static_cast<std::ptrdiff_t>(from),
+                  page.blob.begin() + static_cast<std::ptrdiff_t>(at));
+        from = appendList(page, at, to);
+      }
+      to.insert(to.end(), page.blob.begin() + static_cast<std::ptrdiff_t>(from), page.blob.end());
     }
 
     void writeAllocator(internal::MetaWriter &writer) const {
@@ -1613,6 +1800,12 @@ namespace sc::ecs {
     }
 
     using AllocatorArea = internal::AllocatorState::Area;
+
+    struct GlobalCopy {
+      bool held = false;
+      internal::PageCopy page;
+    };
+
     // Without the mask.
     static constexpr size_t FRAME_BYTES = (4 * sizeof(uint32_t)) + (4 * sizeof(uint64_t));
 
@@ -1621,6 +1814,8 @@ namespace sc::ecs {
     internal::AllocatorState m_state;
     // Of every entry of the schema, by page number.
     std::vector<std::vector<internal::PageCopy>> m_copies;
+    // Of every global value of the schema.
+    std::vector<GlobalCopy> m_globalCopies;
     // The pages of m_state by number, and where m_state has each.
     std::vector<PagePlace> m_places;
     std::vector<uint32_t> m_numbers;
@@ -1648,6 +1843,8 @@ namespace sc::ecs {
   // and what is checked is checked before anything is written for it. What a
   // save of bytes says inside a component is not checked: a bool that is not
   // 0 or 1 gets through. No hooks run, loaded components count as changed.
+  // Global values the world has may stay: they are assigned, see
+  // SaveSchema::global.
   //
   // The components are unpacked on the calling thread and at most helpers
   // threads of the pool. Throws std::logic_error for a world that was used.
@@ -1880,6 +2077,48 @@ namespace sc::ecs {
         frame.number = number;
         perEntry[component] += count;
         frames.push_back(frame);
+      }
+
+      // Each once, or a value could be read twice.
+      uint64_t globalCount = 0;
+      if (!reader.get(globalCount)) {
+        return Failed{LoadError::Damaged};
+      }
+      std::vector<const internal::SavedGlobal *> globalsSeen;
+      for (uint64_t i = 0; i < globalCount; ++i) {
+        uint64_t nameSize = 0;
+        std::string name;
+        uint32_t version = 0;
+        uint64_t rawBytes = 0;
+        std::span<const std::byte> raw;
+        if (!reader.get(nameSize) || !reader.getString(name, nameSize) || !reader.get(version) ||
+            !reader.get(rawBytes) || !reader.getBytes(raw, rawBytes)) {
+          return Failed{LoadError::Damaged};
+        }
+        const internal::SavedGlobal *const global = schema.findGlobal(name);
+        if (global == nullptr) {
+          if (!schema.m_dropped.contains(name)) {
+            return Failed{std::in_place, LoadError::UnknownComponent, name};
+          }
+          continue;
+        }
+        if (std::ranges::contains(globalsSeen, global)) {
+          return Failed{std::in_place, LoadError::Damaged, name};
+        }
+        globalsSeen.push_back(global);
+        const bool asBytes = global->valueBytes != 0;
+        if (version > global->version || (asBytes && (version != global->version || rawBytes != global->valueBytes))) {
+          return Failed{std::in_place, LoadError::ComponentMismatch, name};
+        }
+        try {
+          if (!global->load(world, raw, version)) {
+            return Failed{std::in_place, LoadError::Damaged, name};
+          }
+        } catch (const std::bad_alloc &) {
+          throw;
+        } catch (...) {
+          return Failed{std::in_place, LoadError::Damaged, name};
+        }
       }
       if (!reader.done()) {
         return Failed{LoadError::Damaged};
