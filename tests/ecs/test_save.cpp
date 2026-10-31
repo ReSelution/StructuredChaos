@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <fstream>
 #include <latch>
+#include <new>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -966,6 +968,29 @@ TEST_CASE("SaveCopy::Changed copies all of it when the last snapshot is too long
     CHECK(saver.copiedBytes() == all);
     CHECK(saver.copyMatches(world));
   }
+}
+
+TEST_CASE("SaveCopy::Changed copies all of a new world at the place of the last one", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  // As a game that loads another save into the same place: the clock of the
+  // new world starts anew and passes the tick of the last snapshot.
+  std::optional<World> world;
+  world.emplace();
+  trackAll(*world);
+  fillWorld(*world);
+  world->advanceTick(5000);
+  saver.snapshot(*world, SaveCopy::Changed);
+
+  world.emplace();
+  trackAll(*world);
+  const std::vector<Entity> living = fillWorld(*world);
+  world->get<Position>(living[0]).x = 77.0f;
+  world->advanceTick(6000);
+  saver.snapshot(*world, SaveCopy::Changed);
+  CHECK(saver.copyMatches(*world));
+  CHECK(written(saver) == fullImage(*world, schema));
 }
 
 TEST_CASE("SaveCopy::Changed sees what systems and Commands do", "[ecs][save]") {

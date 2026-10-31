@@ -911,8 +911,7 @@ namespace sc::ecs {
     //
     // Throws std::logic_error for a component with entities that the schema
     // does not name, and whatever a test function of skipEntitiesIf throws;
-    // the next snapshot then copies all of it. A saver knows a world by its
-    // address: release before going on with another one at the same place.
+    // the next snapshot then copies all of it.
     bool snapshot(World &world, SaveCopy how = SaveCopy::Full) {
       if (writing()) {
         return false;
@@ -1131,7 +1130,7 @@ namespace sc::ecs {
       m_ready = false;
       m_prepared = false;
       const bool goesOn =
-          how == SaveCopy::Changed && m_copied && m_world == &world && world.tick() - m_since < MAX_TICKS_APART;
+          how == SaveCopy::Changed && m_copied && m_worldId == world.id() && world.tick() - m_since < MAX_TICKS_APART;
       m_copied = false;
       prepareNumbers();
       m_copies.resize(m_schema.m_entries.size());
@@ -1148,7 +1147,7 @@ namespace sc::ecs {
       }
       // What is written from here on has a later tick.
       m_since = world.advanceTick() - 1;
-      m_world = &world;
+      m_worldId = world.id();
       m_dropped.assign(m_numbers.size(), internal::PageMask{});
       runLivingTests();
     }
@@ -1563,9 +1562,9 @@ namespace sc::ecs {
     // changedWords compares up to 2^31 ticks apart: half of that, well before
     // a write could be taken for an old one.
     static constexpr uint32_t MAX_TICKS_APART = uint32_t{1} << 30;
-    // Whether m_copies is what m_world held at the tick m_since.
+    // Whether m_copies is what the world of m_worldId held at the tick m_since.
     bool m_copied = false;
-    const World *m_world = nullptr;
+    uint64_t m_worldId = 0;
     uint32_t m_since = 0;
     // Of every entry of the schema, whether its column tracked changes then.
     std::vector<bool> m_tracked;

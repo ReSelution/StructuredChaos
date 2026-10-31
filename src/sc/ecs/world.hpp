@@ -485,6 +485,7 @@ namespace sc::ecs::internal {
   }
 
   inline std::atomic<size_t> nextGlobalIndex{0};
+  inline std::atomic<uint64_t> nextWorldId{1};
 
   // A number for every type of global value (World::setGlobal), the same in
   // all worlds and apart from the component types: where a world keeps the
@@ -951,6 +952,10 @@ namespace sc::ecs {
     // 1, after the tick of components that never changed.
     [[nodiscard]] uint32_t tick() const noexcept { return m_clock.load(std::memory_order_relaxed); }
     uint32_t advanceTick(uint32_t by = 1) noexcept { return m_clock.fetch_add(by, std::memory_order_relaxed) + by; }
+
+    // Tells this world from every other of the program, also from one that
+    // lived at the same address before.
+    [[nodiscard]] uint64_t id() const noexcept { return m_id; }
 
     // For the scheduler: counts a stage that runs its systems on the pool for
     // as long as the result exists, if parallel, see assertAlone. Nothing in
@@ -2039,6 +2044,7 @@ namespace sc::ecs {
     // The columns with onRemove hooks.
     std::vector<internal::ColumnBase *> m_removeHooked;
     std::atomic<uint32_t> m_clock{1};
+    const uint64_t m_id = internal::nextWorldId.fetch_add(1, std::memory_order_relaxed);
     // Where the columns of m_columnList keep their headers, in the same
     // order, see ColumnPages. Grown under m_columnMutex; destroy reads it,
     // next to which nothing makes a column.
