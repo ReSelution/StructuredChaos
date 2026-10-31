@@ -12,6 +12,7 @@
 #include <mutex>
 #include <new>
 #include <span>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -88,6 +89,19 @@ namespace sc::ecs {
 } // namespace sc::ecs
 
 namespace sc::ecs::internal {
+
+  // The name of the type as the compiler spells it, for error messages: only
+  // to be read by people, it differs from compiler to compiler.
+  template<typename T>
+  [[nodiscard]] constexpr std::string_view typeName() noexcept {
+    const std::string_view whole = __PRETTY_FUNCTION__;
+    const size_t start = whole.find("T = ");
+    if (start == std::string_view::npos) {
+      return whole;
+    }
+    const std::string_view rest = whole.substr(start + 4);
+    return rest.substr(0, rest.find_first_of(";]"));
+  }
 
   // One bit for every entity of a page.
   inline constexpr size_t PAGE_WORDS = PAGE_SIZE / 64;
@@ -275,6 +289,8 @@ namespace sc::ecs::internal {
     // Whether an entity has the component. Goes through the headers, for what
     // happens now and then: nothing may add or remove next to it.
     [[nodiscard]] virtual bool hasComponents() const noexcept = 0;
+    // The name of the component in the source, for error messages.
+    [[nodiscard]] virtual std::string_view typeName() const noexcept = 0;
 
     // Whether the column has onRemove hooks. Set before the column is used.
     bool removeHooked = false;
@@ -1338,6 +1354,8 @@ namespace sc::ecs::internal {
       }
       return count;
     }
+
+    [[nodiscard]] std::string_view typeName() const noexcept override { return internal::typeName<T>(); }
 
     [[nodiscard]] bool hasComponents() const noexcept override {
       for (size_t word = 0; word < m_headerBlocks.size(); ++word) {

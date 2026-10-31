@@ -93,6 +93,19 @@ namespace sc::ecs {
     OutOfMemory,
   };
 
+  // Why loadWorld gave up, and of what, if it was one thing.
+  struct LoadFailure {
+    LoadFailure(LoadError why, std::string of = {}) : error(why), name(std::move(of)) {} // NOLINT(*-explicit-*)
+
+    friend bool operator==(const LoadFailure &failure, LoadError error) noexcept { return failure.error == error; }
+
+    LoadError error;
+    // The name in the schema or in the save of the component or global value:
+    // with UnknownComponent and ComponentMismatch always, with Damaged if a
+    // read or migrate function found it.
+    std::string name;
+  };
+
   // What the write function of SaveSchema::custom writes a component to.
   class SaveWriter {
   public:
@@ -820,7 +833,7 @@ namespace sc::ecs {
 
   private:
     friend class WorldSaver;
-    friend std::expected<void, LoadError> loadWorld(World &, const SaveSchema &, std::span<const std::byte>,
+    friend std::expected<void, LoadFailure> loadWorld(World &, const SaveSchema &, std::span<const std::byte>,
                                                     std::span<const io::Codec *const>, size_t);
 
     struct EntityTest {
@@ -1638,11 +1651,11 @@ namespace sc::ecs {
   //
   // The components are unpacked on the calling thread and at most helpers
   // threads of the pool. Throws std::logic_error for a world that was used.
-  [[nodiscard]] inline std::expected<void, LoadError>
+  [[nodiscard]] inline std::expected<void, LoadFailure>
   loadWorld(World &world, const SaveSchema &schema, std::span<const std::byte> image,
             std::span<const io::Codec *const> codecs = io::builtInCodecs(), size_t helpers = SIZE_MAX) {
     using internal::PageMask;
-    using Failed = std::unexpected<LoadError>;
+    using Failed = std::unexpected<LoadFailure>;
     const auto codecOf = [&](uint32_t id) -> const io::Codec * {
       const auto found = std::ranges::find_if(codecs, [&](const io::Codec *codec) { return codec->id() == id; });
       return found != codecs.end() ? *found : nullptr;
@@ -1729,24 +1742,24 @@ namespace sc::ecs {
         }
         const internal::SavedColumn *const entry = schema.findName(name);
         if (entry == nullptr && !schema.m_dropped.contains(name)) {
-          return Failed{LoadError::UnknownComponent};
+          return Failed{std::in_place, LoadError::UnknownComponent, name};
         }
         const internal::Migration *migration = nullptr;
         if (entry != nullptr) {
           if (entry->custom != (kind == internal::KIND_CUSTOM)) {
-            return Failed{LoadError::ComponentMismatch};
+            return Failed{std::in_place, LoadError::ComponentMismatch, name};
           }
           if (entry->custom) {
             // Its read function knows the older ones.
             if (version > entry->version) {
-              return Failed{LoadError::ComponentMismatch};
+              return Failed{std::in_place, LoadError::ComponentMismatch, name};
             }
           } else if (entry->version != version || entry->valueBytes() != valueBytes) {
             const auto found = std::ranges::find_if(entry->migrations, [&](const internal::Migration &each) {
               return each.from == version && each.oldBytes == valueBytes;
             });
             if (found == entry->migrations.end()) {
-              return Failed{LoadError::ComponentMismatch};
+              return Failed{std::in_place, LoadError::ComponentMismatch, name};
             }
             migration = &*found;
           }
@@ -1882,9 +1895,13 @@ namespace sc::ecs {
       }
 
       std::atomic<int> failure{-1};
-      const auto fail = [&](LoadError error) {
+      // Written by the one thread that set failure, read after the loop.
+      const internal::SavedColumn *failedEntry = nullptr;
+      const auto fail = [&](LoadError error, const internal::SavedColumn *entry) {
         int none = -1;
-        failure.compare_exchange_strong(none, static_cast<int>(error), std::memory_order_relaxed);
+        if (failure.compare_exchange_strong(none, static_cast<int>(error), std::memory_order_relaxed)) {
+          failedEntry = entry;
+        }
       };
       threading::parallelFor(frames.size(), 1, helpers, [&](size_t first, size_t last) {
         std::vector<std::byte> unpacked;
@@ -1896,7 +1913,7 @@ namespace sc::ecs {
           const std::span<const std::byte> block =
               image.subspan(static_cast<size_t>(frame.offset), static_cast<size_t>(frame.packed));
           if (internal::hashOf(block) != frame.hash) {
-            fail(LoadError::Damaged);
+            fail(LoadError::Damaged, frame.entry);
             return;
           }
           const auto raw = static_cast<size_t>(frame.raw);
@@ -1910,14 +1927,14 @@ namespace sc::ecs {
               const auto bytes = std::make_unique_for_overwrite<std::byte[]>(raw);
               const std::span<std::byte> whole{bytes.get(), raw};
               if (raw != 0 && !frame.codec->unpack(block, whole)) {
-                fail(LoadError::Damaged);
+                fail(LoadError::Damaged, frame.entry);
                 return;
               }
               auto *const values = static_cast<std::byte *>(frame.entry->startLoad(world, frame.number, frame.mask));
               started = true;
               if (!frame.entry->loadCustom(values, frame.mask, whole, frame.version)) {
                 frame.entry->abandonLoad(world, frame.number, frame.mask);
-                fail(LoadError::Damaged);
+                fail(LoadError::Damaged, frame.entry);
                 return;
               }
               frame.entry->finishLoad(world, frame.number, frame.mask);
@@ -1925,13 +1942,13 @@ namespace sc::ecs {
               if (started) {
                 frame.entry->abandonLoad(world, frame.number, frame.mask);
               }
-              fail(LoadError::OutOfMemory);
+              fail(LoadError::OutOfMemory, frame.entry);
               return;
             } catch (...) {
               if (started) {
                 frame.entry->abandonLoad(world, frame.number, frame.mask);
               }
-              fail(LoadError::Damaged);
+              fail(LoadError::Damaged, frame.entry);
               return;
             }
             continue;
@@ -1942,7 +1959,7 @@ namespace sc::ecs {
             if (!direct && raw != 0) {
               unpacked.resize(raw);
               if (!frame.codec->unpack(block, unpacked)) {
-                fail(LoadError::Damaged);
+                fail(LoadError::Damaged, frame.entry);
                 return;
               }
             }
@@ -1952,7 +1969,7 @@ namespace sc::ecs {
               // Right into the column, with no buffer on the way.
               if (!frame.codec->unpack(block, {values, raw})) {
                 frame.entry->abandonLoad(world, frame.number, frame.mask);
-                fail(LoadError::Damaged);
+                fail(LoadError::Damaged, frame.entry);
                 return;
               }
             } else if (raw != 0) {
@@ -1975,20 +1992,20 @@ namespace sc::ecs {
             if (started) {
               frame.entry->abandonLoad(world, frame.number, frame.mask);
             }
-            fail(LoadError::OutOfMemory);
+            fail(LoadError::OutOfMemory, frame.entry);
             return;
           } catch (...) {
             // Of a migration; what it made is trivially destructible.
             if (started) {
               frame.entry->abandonLoad(world, frame.number, frame.mask);
             }
-            fail(LoadError::Damaged);
+            fail(LoadError::Damaged, frame.entry);
             return;
           }
         }
       });
       if (const int failed = failure.load(std::memory_order_relaxed); failed != -1) {
-        return Failed{static_cast<LoadError>(failed)};
+        return Failed{std::in_place, static_cast<LoadError>(failed), failedEntry != nullptr ? failedEntry->name : ""};
       }
     } catch (const std::bad_alloc &) {
       return Failed{LoadError::OutOfMemory};

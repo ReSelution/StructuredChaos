@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/generators/catch_generators_range.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <array>
@@ -169,6 +170,38 @@ TEST_CASE("a saved world comes back the same", "[ecs][save]") {
   }
 }
 
+TEST_CASE("a failure names the component", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Health>("test/health", 1);
+  World from;
+  from.emplace<Health>(from.create(), 1);
+  const std::vector<std::byte> image = save(from, schema);
+  World to;
+  SECTION("one the schema does not know") {
+    const SaveSchema none;
+    const auto loaded = loadWorld(to, none, image);
+    CHECK(loaded.error() == LoadError::UnknownComponent);
+    CHECK(loaded.error().name == "test/health");
+  }
+  SECTION("one of another version") {
+    SaveSchema later;
+    later.bytes<Health>("test/health", 2);
+    const auto loaded = loadWorld(to, later, image);
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().name == "test/health");
+  }
+  SECTION("one a migration failed on") {
+    SaveSchema later;
+    later.bytes<Health>("test/health", 2).migrate<Health>(1, [](const Health &) -> Health {
+      throw std::runtime_error("test");
+    });
+    const auto loaded = loadWorld(to, later, image);
+    CHECK(loaded.error() == LoadError::Damaged);
+    CHECK(loaded.error().name == "test/health");
+  }
+}
+
 TEST_CASE("an empty world saves and loads", "[ecs][save]") {
   sc::threading::init();
   const SaveSchema schema = basicSchema();
@@ -226,7 +259,7 @@ TEST_CASE("a component with entities the schema does not name stops a snapshot",
   const Entity entity = world.create();
   world.emplace<Unnamed>(entity, 1);
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  CHECK_THROWS_AS(saver.snapshot(world), std::logic_error);
+  CHECK_THROWS_WITH(saver.snapshot(world), Catch::Matchers::ContainsSubstring("Unnamed"));
 
   SECTION("not once they are gone") {
     world.erase<Unnamed>(entity);
