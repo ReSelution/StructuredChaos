@@ -133,6 +133,7 @@ benchmark(
 test_io = executable(
   'test_io',
   sources: [
+    'io/test_atomic_file.cpp',
     'io/test_codec.cpp',
     'io/test_file_reader.cpp',
   ],

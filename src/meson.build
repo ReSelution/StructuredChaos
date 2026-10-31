@@ -1,4 +1,5 @@
 sc_sources = files(
+  'sc/io/atomic_file.cpp',
   'sc/io/codec.cpp',
   'sc/io/file_reader.cpp',
   'sc/localizations/magpie_translator.cpp',
