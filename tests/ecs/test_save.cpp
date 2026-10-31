@@ -1542,6 +1542,24 @@ TEST_CASE("write puts a save into a file while the game goes on", "[ecs][save]")
   CHECK(loaded);
 }
 
+TEST_CASE("release waits for a write on its way", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  const SaveDir directory;
+  const std::filesystem::path path = directory.path / "world.sav";
+  World from;
+  const std::vector<Entity> living = fillWorld(from, 100 * PAGE_SIZE);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  REQUIRE(saver.snapshot(from));
+  auto task = saver.write(path);
+  saver.release();
+  CHECK_FALSE(saver.writing());
+  REQUIRE(task.get().has_value());
+  World to;
+  REQUIRE(loadWorld(to, schema, fileBytes(path)).has_value());
+  checkSameWorld(from, to, living);
+}
+
 TEST_CASE("snapshot waits its turn while write is on its way", "[ecs][save]") {
   sc::threading::init();
   std::latch started{1};

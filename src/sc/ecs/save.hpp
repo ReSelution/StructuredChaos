@@ -1049,9 +1049,11 @@ namespace sc::ecs {
       return size;
     }
 
-    // Gives the copy back. Needs a snapshot before the next writeTo, which then
-    // copies all of it.
+    // Gives the copy back, after a write on its way, which reads it: with no
+    // lane running, that is never, see write. Needs a snapshot before the next
+    // writeTo, which then copies all of it.
     void release() noexcept {
+      waitUntilWritten();
       m_copies.clear();
       m_ready = false;
       m_prepared = false;
