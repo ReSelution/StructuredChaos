@@ -1036,6 +1036,8 @@ namespace sc::ecs {
             packed.resize(raw != 0 ? std::max(raw, m_codec.maxPacked(raw)) : 0);
             packJob(job, raw, gathered, packed);
             const size_t at = tail.fetch_add(job.packed, std::memory_order_relaxed);
+            // TODO: packed is empty and its data null for a frame of a tag:
+            // UBSan reports this memcpy, also of size 0. Skip it then.
             std::memcpy(out.data() + at, packed.data(), job.packed);
             job.offset = at;
           } catch (...) {
