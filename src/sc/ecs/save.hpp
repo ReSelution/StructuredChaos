@@ -682,7 +682,13 @@ namespace sc::ecs {
 
       // A save of the given older version holds Old instead, of which the
       // function makes T when it is loaded: T(const Old &). One for every
-      // version that is still to be read.
+      // version that is still to be read. Whatever it throws but std::bad_alloc
+      // counts as damage. It may run on several threads at once.
+      //
+      // TODO: for a T without members the function is called with a null place
+      // to make T at (UBSan: "constructor call on null pointer"); it should not
+      // construct there. skipIf and skipIfGone bind a null reference for such a
+      // T as well (read off the code), skipEntitiesIf has a static_assert for it.
       template<typename Old, typename Function>
       Rules &migrate(uint32_t from, Function function) {
         static_assert(std::is_trivially_copyable_v<Old> && std::is_default_constructible_v<Old>,
@@ -1885,6 +1891,7 @@ namespace sc::ecs {
             continue;
           }
           const bool direct = full && frame.migration == nullptr;
+          bool started = false;
           try {
             if (!direct && raw != 0) {
               unpacked.resize(raw);
@@ -1894,6 +1901,7 @@ namespace sc::ecs {
               }
             }
             auto *const values = static_cast<std::byte *>(frame.entry->startLoad(world, frame.number, frame.mask));
+            started = true;
             if (direct && raw != 0) {
               // Right into the column, with no buffer on the way.
               if (!frame.codec->unpack(block, {values, raw})) {
@@ -1918,7 +1926,17 @@ namespace sc::ecs {
             }
             frame.entry->finishLoad(world, frame.number, frame.mask);
           } catch (const std::bad_alloc &) {
+            if (started) {
+              frame.entry->abandonLoad(world, frame.number, frame.mask);
+            }
             fail(LoadError::OutOfMemory);
+            return;
+          } catch (...) {
+            // Of a migration; what it made is trivially destructible.
+            if (started) {
+              frame.entry->abandonLoad(world, frame.number, frame.mask);
+            }
+            fail(LoadError::Damaged);
             return;
           }
         }

@@ -1323,6 +1323,22 @@ TEST_CASE("a component saved as bytes migrates from older layouts", "[ecs][save]
     now.bytes<NewPosition>("test/position", 3).migrate<Health>(1, [](const Health &) { return NewPosition{}; });
     CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
   }
+  SECTION("a function that throws is damage, with nothing left behind") {
+    SaveSchema now;
+    now.bytes<NewPosition>("test/position", 3).migrate<OldPosition>(1, [](const OldPosition &) -> NewPosition {
+      throw std::runtime_error("test");
+    });
+    CHECK(loadWorld(to, now, image).error() == LoadError::Damaged);
+    CHECK_FALSE(to.column<NewPosition>().hasComponents());
+  }
+  SECTION("a function out of memory says so") {
+    SaveSchema now;
+    now.bytes<NewPosition>("test/position", 3).migrate<OldPosition>(1, [](const OldPosition &) -> NewPosition {
+      throw std::bad_alloc{};
+    });
+    CHECK(loadWorld(to, now, image).error() == LoadError::OutOfMemory);
+    CHECK_FALSE(to.column<NewPosition>().hasComponents());
+  }
 }
 
 TEST_CASE("a schema refuses a migration from the current version or of a custom component", "[ecs][save]") {
