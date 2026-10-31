@@ -1,4 +1,6 @@
 option('enable_chaos_stats', type: 'boolean', value: false, description: 'Enable Chaos Stats')
+option('zstd_codec', type: 'boolean', value: true, description: 'Build sc::io::zstdCodec')
+option('lz4_codec', type: 'boolean', value: true, description: 'Build sc::io::lz4Codec')
 option('dump_magpie', type: 'boolean', value: false, description: 'Enable Magpie Dumping')
 option(
   'mimalloc_new_delete',

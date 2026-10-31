@@ -28,6 +28,9 @@ if get_option('enable_chaos_stats')
   conf_data.set('CHAOS_STATS_ENABLED', 1)
 endif
 
+conf_data.set('SC_ZSTD_CODEC', get_option('zstd_codec'))
+conf_data.set('SC_LZ4_CODEC', get_option('lz4_codec'))
+
 if get_option('dump_magpie')
   conf_data.set('DUMP_MAGPIE', 1)
 endif

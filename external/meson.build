@@ -76,6 +76,25 @@ else
   liburing_dep = dependency('', required: false)
 endif
 
+# The codecs of sc::io, each of which can be left out of a build. A library of
+# the system comes first, and that may be a shared one; only what the wraps
+# build is static.
+codec_deps = []
+if get_option('zstd_codec')
+  codec_deps += dependency(
+    'libzstd',
+    fallback: ['zstd', 'libzstd_dep'],
+    default_options: ['default_library=static'],
+  )
+endif
+if get_option('lz4_codec')
+  codec_deps += dependency(
+    'liblz4',
+    fallback: ['lz4', 'liblz4_dep'],
+    default_options: ['default_library=static'],
+  )
+endif
+
 # Needed by the public headers, so every consumer gets them as well.
 sc_public_deps = [
   spdlog_dep,
@@ -89,4 +108,5 @@ sc_public_deps = [
 sc_private_deps = [
   liburing_dep,
   simdutf_dep,
+  codec_deps,
 ]

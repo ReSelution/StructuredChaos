@@ -3,3 +3,5 @@
 #mesondefine CHAOS_STATS_ENABLED
 #mesondefine DUMP_MAGPIE
 #mesondefine PROJECT_VERSION
+#mesondefine SC_LZ4_CODEC
+#mesondefine SC_ZSTD_CODEC
