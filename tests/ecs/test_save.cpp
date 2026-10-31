@@ -60,7 +60,7 @@ namespace {
   std::vector<std::byte> save(World &world, const SaveSchema &schema,
                               const sc::io::Codec &codec = sc::io::defaultCodec()) {
     WorldSaver saver{schema, codec};
-    saver.snapshot(world);
+    REQUIRE(saver.snapshot(world));
     std::vector<std::byte> image(saver.maxImageBytes());
     image.resize(saver.writeTo(image));
     return image;
@@ -186,7 +186,7 @@ TEST_CASE("a saver takes one snapshot after the other", "[ecs][save]") {
   std::vector<Entity> living = fillWorld(from);
   WorldSaver saver{schema, sc::io::defaultCodec()};
   for (int round = 0; round < 3; ++round) {
-    saver.snapshot(from);
+    REQUIRE(saver.snapshot(from));
     from.emplace<Position>(from.create(), 1.0f, 2.0f);
     std::vector<std::byte> image(saver.maxImageBytes());
     image.resize(saver.writeTo(image));
@@ -210,7 +210,7 @@ TEST_CASE("writeTo twice writes the same save", "[ecs][save]") {
   fillWorld(from);
   from.emplace<Temporary>(from.create());
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  saver.snapshot(from);
+  REQUIRE(saver.snapshot(from));
   std::vector<std::byte> first(saver.maxImageBytes());
   first.resize(saver.writeTo(first));
   std::vector<std::byte> second(saver.maxImageBytes());
@@ -384,7 +384,7 @@ TEST_CASE("a test function that throws stops the save and leaves the world alone
     SaveSchema schema;
     schema.bytes<Position>("test/position", 1).skipIf([=](Entity, const Position &) -> bool { return thrower(); });
     WorldSaver saver{schema, sc::io::defaultCodec()};
-    saver.snapshot(world);
+    REQUIRE(saver.snapshot(world));
     CHECK_THROWS_AS(static_cast<void>(saver.maxImageBytes()), std::runtime_error);
   }
   CHECK(world.valid(entity));
@@ -653,7 +653,7 @@ namespace {
   // What a fresh saver with SaveCopy::Full makes of the world now.
   std::vector<std::byte> fullImage(World &world, const SaveSchema &schema) {
     WorldSaver saver{schema, sc::io::defaultCodec()};
-    saver.snapshot(world);
+    REQUIRE(saver.snapshot(world));
     return written(saver);
   }
 
@@ -666,7 +666,7 @@ TEST_CASE("SaveCopy::Changed writes the same save as SaveCopy::Full", "[ecs][sav
   trackAll(world);
   std::vector<Entity> living = fillWorld(world);
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   std::mt19937 generator(3); // NOLINT(bugprone-random-generator-seed)
 
   for (int round = 0; round < 40; ++round) {
@@ -718,7 +718,7 @@ TEST_CASE("SaveCopy::Changed writes the same save as SaveCopy::Full", "[ecs][sav
     if (round % 3 == 0) {
       world.advanceTick();
     }
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copyMatches(world));
     CHECK(written(saver) == fullImage(world, schema));
   }
@@ -743,33 +743,33 @@ TEST_CASE("SaveCopy::Changed copies only what changed", "[ecs][save]") {
   const size_t wordBytes = 64 * sizeof(Position);
   WorldSaver saver{schema, sc::io::defaultCodec()};
 
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(saver.copiedBytes() == allBytes);
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(saver.copiedBytes() == 0);
 
   SECTION("a write takes its word") {
     world.get<Position>(entities[0]).x = 5.0f;
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == wordBytes);
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == 0);
   }
   SECTION("reading takes nothing") {
     const World &read = world;
     static_cast<void>(read.get<Position>(entities[0]));
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == 0);
   }
   SECTION("a write in two words takes two") {
     world.get<Position>(entities[0]).x = 5.0f;
     world.get<Position>(entities[PAGE_SIZE + 64]).x = 5.0f;
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == 2 * wordBytes);
   }
   SECTION("an erase, which sets no tick, takes its word") {
     world.erase<Position>(entities[0]);
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == wordBytes);
     CHECK(saver.copyMatches(world));
   }
@@ -777,29 +777,29 @@ TEST_CASE("SaveCopy::Changed copies only what changed", "[ecs][save]") {
     for (uint32_t i = 0; i < 64; ++i) {
       world.erase<Position>(entities[i]);
     }
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == 0);
     CHECK(saver.copyMatches(world));
   }
   SECTION("a loop that writes takes all it goes through") {
     world.each<Position>([](Position &) {});
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == allBytes);
   }
   SECTION("SaveCopy::Full takes all of it") {
-    saver.snapshot(world);
+    REQUIRE(saver.snapshot(world));
     CHECK(saver.copiedBytes() == allBytes);
   }
   SECTION("release takes it back to the start") {
     saver.release();
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == allBytes);
   }
   SECTION("another world takes all of it") {
     World other;
     other.trackChanges<Position>();
     other.emplace<Position>(other.create(), 1.0f, 1.0f);
-    saver.snapshot(other, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(other, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == 64 * sizeof(Position));
     CHECK(saver.copyMatches(other));
     CHECK(written(saver) == fullImage(other, schema));
@@ -819,22 +819,22 @@ TEST_CASE("SaveCopy::Changed copies a column that does not track all of it", "[e
   World world;
   const std::vector<Entity> living = fillWorld(world, 100);
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   const size_t all = saver.copiedBytes();
   REQUIRE(all != 0);
 
   world.get<Position>(living[0]).x = 5.0f;
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(saver.copiedBytes() == all);
   CHECK(written(saver) == fullImage(world, schema));
 
   SECTION("and all of it once more when it starts to track") {
     world.trackChanges<Position>();
     world.get<Position>(living[1]).x = 6.0f;
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == all);
     CHECK(written(saver) == fullImage(world, schema));
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() < all);
   }
 }
@@ -851,13 +851,13 @@ TEST_CASE("SaveCopy::Changed follows pages that come and go", "[ecs][save]") {
     entities.push_back(entity);
   }
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
 
   // The page in the middle goes.
   for (uint32_t i = PAGE_SIZE; i < 2 * PAGE_SIZE; ++i) {
     world.erase<Position>(entities[i]);
   }
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(saver.copiedBytes() == 0);
   CHECK(saver.copyMatches(world));
   CHECK(written(saver) == fullImage(world, schema));
@@ -866,7 +866,7 @@ TEST_CASE("SaveCopy::Changed follows pages that come and go", "[ecs][save]") {
   for (uint32_t i = PAGE_SIZE; i < 2 * PAGE_SIZE; ++i) {
     world.emplace<Position>(entities[i], -1.0f, -1.0f);
   }
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(saver.copiedBytes() == PAGE_SIZE * sizeof(Position));
   CHECK(written(saver) == fullImage(world, schema));
 }
@@ -892,18 +892,18 @@ TEST_CASE("SaveCopy::Changed keeps the rules of the schema", "[ecs][save]") {
     entities.push_back(entity);
   }
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(written(saver) == fullImage(world, schema));
 
   world.get<Health>(entities[0]).value = 1;
   world.emplace<Npc>(entities[1], 1);
   world.emplace<Temporary>(entities[2]);
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(written(saver) == fullImage(world, schema));
 
   world.erase<Temporary>(entities[2]);
   world.erase<Npc>(entities[1]);
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(written(saver) == fullImage(world, schema));
 }
 
@@ -915,24 +915,24 @@ TEST_CASE("a write the ticks do not show is found", "[ecs][save]") {
   const Entity entity = world.create();
   world.emplace<Position>(entity, 1.0f, 1.0f);
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(saver.copyMatches(world));
 
   // What a reference kept from before the snapshot does.
   auto &kept = world.get<Position>(entity);
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   kept.x = 2.0f;
   CHECK_FALSE(saver.copyMatches(world));
 
 #ifndef NDEBUG
   CHECK_THROWS_AS(saver.snapshot(world, SaveCopy::Changed), std::logic_error);
 #else
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK_FALSE(saver.copyMatches(world));
 #endif
 
   // SaveCopy::Full is right whatever happened.
-  saver.snapshot(world);
+  REQUIRE(saver.snapshot(world));
   CHECK(saver.copyMatches(world));
 }
 
@@ -944,27 +944,27 @@ TEST_CASE("SaveCopy::Changed copies all of it when the last snapshot is too long
   const Entity entity = world.create();
   world.emplace<Position>(entity, 1.0f, 1.0f);
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   const size_t all = saver.copiedBytes();
 
   SECTION("just before") {
     world.advanceTick((uint32_t{1} << 30) - 2);
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == 0);
   }
   SECTION("from there on") {
     world.advanceTick(uint32_t{1} << 30);
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == all);
   }
   SECTION("across the overflow of the clock") {
     world.advanceTick(uint32_t{3} << 30);
-    saver.snapshot(world, SaveCopy::Changed);
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     world.advanceTick(uint32_t{1} << 29);
     world.advanceTick(uint32_t{1} << 28);
     world.get<Position>(entity).x = 9.0f;
-    saver.snapshot(world, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
     CHECK(saver.copiedBytes() == all);
     CHECK(saver.copyMatches(world));
   }
@@ -981,14 +981,14 @@ TEST_CASE("SaveCopy::Changed copies all of a new world at the place of the last 
   trackAll(*world);
   fillWorld(*world);
   world->advanceTick(5000);
-  saver.snapshot(*world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(*world, SaveCopy::Changed));
 
   world.emplace();
   trackAll(*world);
   const std::vector<Entity> living = fillWorld(*world);
   world->get<Position>(living[0]).x = 77.0f;
   world->advanceTick(6000);
-  saver.snapshot(*world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(*world, SaveCopy::Changed));
   CHECK(saver.copyMatches(*world));
   CHECK(written(saver) == fullImage(*world, schema));
 }
@@ -1000,7 +1000,7 @@ TEST_CASE("SaveCopy::Changed sees what systems and Commands do", "[ecs][save]") 
   trackAll(world);
   const std::vector<Entity> living = fillWorld(world);
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
 
   SECTION("a system that writes") {
     sc::ecs::Scheduler scheduler;
@@ -1020,7 +1020,7 @@ TEST_CASE("SaveCopy::Changed sees what systems and Commands do", "[ecs][save]") 
     });
     scheduler.run(world);
   }
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(saver.copyMatches(world));
   CHECK(written(saver) == fullImage(world, schema));
 }
@@ -1122,11 +1122,11 @@ TEST_CASE("a custom component goes with SaveCopy::Changed and the rules", "[ecs]
   world.emplace<Temporary>(entities[1]);
 
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(written(saver) == fullImage(world, schema));
   // It is written anew every time, seen through the ticks or not.
   world.get<Inventory>(entities[3]).owner = "changed";
-  saver.snapshot(world, SaveCopy::Changed);
+  REQUIRE(saver.snapshot(world, SaveCopy::Changed));
   CHECK(saver.copiedBytes() != 0);
   CHECK(written(saver) == fullImage(world, schema));
 
@@ -1454,10 +1454,10 @@ TEST_CASE("a relation of entities that are left out", "[ecs][save]") {
   SECTION("the same with SaveCopy::Changed") {
     from.trackChanges<Marked>();
     WorldSaver saver{schema, sc::io::defaultCodec()};
-    saver.snapshot(from, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(from, SaveCopy::Changed));
     CHECK(written(saver) == fullImage(from, schema));
     from.emplace<Temporary>(left);
-    saver.snapshot(from, SaveCopy::Changed);
+    REQUIRE(saver.snapshot(from, SaveCopy::Changed));
     CHECK(written(saver) == fullImage(from, schema));
   }
 }
@@ -1516,7 +1516,7 @@ TEST_CASE("writeFile makes the same save as writeTo", "[ecs][save]") {
   World from;
   fillWorld(from);
   WorldSaver saver{schema, sc::io::defaultCodec()};
-  saver.snapshot(from);
+  REQUIRE(saver.snapshot(from));
   const auto size = saver.writeFile(path);
   REQUIRE(size.has_value());
   CHECK(*size == std::filesystem::file_size(path));

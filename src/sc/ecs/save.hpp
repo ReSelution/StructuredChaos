@@ -44,8 +44,9 @@
 //   schema.skipEntitiesWith<Temporary>();
 //
 //   WorldSaver saver{schema, sc::io::defaultCodec()};
-//   saver.snapshot(world);                       // at a schedule point: all that blocks
-//   auto task = saver.write("slot1.sav");        // on the background lane, the game goes on
+//   if (saver.snapshot(world)) {                 // at a schedule point: all that blocks
+//     auto task = saver.write("slot1.sav");      // on the background lane, the game goes on
+//   }
 //
 //   saver.saveNow(world, "slot1.sav");           // at the end of the game: all threads, no copy
 //
@@ -913,12 +914,13 @@ namespace sc::ecs {
     WorldSaver &operator=(const WorldSaver &) = delete;
 
     // False, with nothing done, while write is still on its way: the last
-    // snapshot is not in its file yet, so the game goes on and tries later.
+    // snapshot is not in its file yet, so the game goes on and tries later. A
+    // write after a false would put the older snapshot into the new file.
     //
     // Throws std::logic_error for a component with entities that the schema
     // does not name, and whatever a test function of skipEntitiesIf throws;
     // the next snapshot then copies all of it.
-    bool snapshot(World &world, SaveCopy how = SaveCopy::Full) {
+    [[nodiscard]] bool snapshot(World &world, SaveCopy how = SaveCopy::Full) {
       if (writing()) {
         return false;
       }

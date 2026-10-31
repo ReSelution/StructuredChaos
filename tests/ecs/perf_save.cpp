@@ -91,13 +91,13 @@ namespace {
 
   void measure(const char *title, World &world, const SaveSchema &schema, const sc::io::Codec &codec) {
     WorldSaver saver{schema, codec};
-    saver.snapshot(world);
-    const double snapshot = medianMillis(7, [&] { saver.snapshot(world); });
+    static_cast<void>(saver.snapshot(world));
+    const double snapshot = medianMillis(7, [&] { static_cast<void>(saver.snapshot(world)); });
     double write = 0.0;
     std::vector<std::byte> image;
     std::vector<double> writes;
     for (int run = 0; run < 5; ++run) {
-      saver.snapshot(world);
+      static_cast<void>(saver.snapshot(world));
       const Clock::time_point start = Clock::now();
       image.resize(saver.maxImageBytes());
       image.resize(saver.writeTo(image));
@@ -132,7 +132,7 @@ namespace {
     schema.bytes<Target>("perf/target", 1);
     schema.bytes<Npc>("perf/npc", 1);
     WorldSaver saver{schema, sc::io::defaultCodec()};
-    saver.snapshot(world);
+    static_cast<void>(saver.snapshot(world));
     std::vector<Entity> entities;
     world.each<Transform>([&](Entity entity, const Transform &) { entities.push_back(entity); });
     std::mt19937 generator(9); // NOLINT(bugprone-random-generator-seed)
@@ -144,7 +144,7 @@ namespace {
           world.get<Transform>(entities[i]).position[1] += 1.0f;
         }
         const Clock::time_point start = Clock::now();
-        saver.snapshot(world, sc::ecs::SaveCopy::Changed);
+        static_cast<void>(saver.snapshot(world, sc::ecs::SaveCopy::Changed));
         times.push_back(millisSince(start));
       }
       std::ranges::sort(times);
@@ -160,13 +160,13 @@ namespace {
     for (int run = 0; run < 9; ++run) {
       world.each<Transform>([](Transform &transform) { transform.position[1] += 1.0f; });
       const Clock::time_point start = Clock::now();
-      saver.snapshot(world, sc::ecs::SaveCopy::Changed);
+      static_cast<void>(saver.snapshot(world, sc::ecs::SaveCopy::Changed));
       times.push_back(millisSince(start));
     }
     std::ranges::sort(times);
     std::println("Changed, {:<20} snapshot {:7.2f} ms | {:8.2f} MB copied", "a loop over Transform",
                  times[times.size() / 2], static_cast<double>(saver.copiedBytes()) / 1e6);
-    saver.snapshot(world);
+    static_cast<void>(saver.snapshot(world));
     std::println("Full, for comparison          snapshot copies {:.2f} MB",
                  static_cast<double>(saver.copiedBytes()) / 1e6);
 
@@ -227,13 +227,13 @@ int main(int argc, char **argv) {
                    static_cast<double>(std::filesystem::file_size(path)) / 1e6);
     };
     onDisk("write on one thread", [&] {
-      saver.snapshot(world);
+      static_cast<void>(saver.snapshot(world));
       if (!saver.writeFile(path).has_value()) {
         std::abort();
       }
     });
     onDisk("write on the lane", [&] {
-      saver.snapshot(world);
+      static_cast<void>(saver.snapshot(world));
       auto task = saver.write(path);
       if (!task.get().has_value()) {
         std::abort();
