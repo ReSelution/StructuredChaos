@@ -1560,6 +1560,27 @@ TEST_CASE("release waits for a write on its way", "[ecs][save]") {
   checkSameWorld(from, to, living);
 }
 
+TEST_CASE("copyMatches says no without a copy", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  const SaveDir directory;
+  World world;
+  fillWorld(world);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  CHECK_FALSE(saver.copyMatches(world));
+
+  SECTION("after saveNow, which reads the columns themselves") {
+    REQUIRE(saver.saveNow(world, directory.path / "world.sav").has_value());
+    CHECK_FALSE(saver.copyMatches(world));
+  }
+  SECTION("after release") {
+    REQUIRE(saver.snapshot(world));
+    CHECK(saver.copyMatches(world));
+    saver.release();
+    CHECK_FALSE(saver.copyMatches(world));
+  }
+}
+
 TEST_CASE("snapshot waits its turn while write is on its way", "[ecs][save]") {
   sc::threading::init();
   std::latch started{1};

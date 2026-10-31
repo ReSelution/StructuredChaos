@@ -918,7 +918,7 @@ namespace sc::ecs {
       }
       takeCopies(world, how, false);
 #ifndef NDEBUG
-      if (how == SaveCopy::Changed && !copyMatches(world)) {
+      if (how == SaveCopy::Changed && !pagesMatch(world)) {
         throw std::logic_error("sc::ecs: a write the ticks do not show, through a reference kept since a snapshot?");
       }
 #endif
@@ -1065,14 +1065,9 @@ namespace sc::ecs {
 
     // Whether the copy is what the world holds right now. Goes through all of
     // it: for finding a write the ticks do not show, see SaveCopy::Changed.
-    [[nodiscard]] bool copyMatches(World &world) const {
-      for (size_t i = 0; i < m_copies.size(); ++i) {
-        if (m_schema.m_entries[i]->copyMask && !m_schema.m_entries[i]->matches(world, m_numbers, m_copies[i])) {
-          return false;
-        }
-      }
-      return true;
-    }
+    // False without a copy: before the first snapshot, after release, a
+    // snapshot that threw and saveNow, which makes none.
+    [[nodiscard]] bool copyMatches(World &world) const { return m_copied && pagesMatch(world); }
 
     // How much room writeTo needs at most for the last snapshot. Runs the test
     // functions, the first time after a snapshot, and throws what they throw.
@@ -1123,6 +1118,15 @@ namespace sc::ecs {
       uint64_t raw = 0;
       uint64_t hash = 0;
     };
+
+    [[nodiscard]] bool pagesMatch(World &world) const {
+      for (size_t i = 0; i < m_copies.size(); ++i) {
+        if (m_schema.m_entries[i]->copyMask && !m_schema.m_entries[i]->matches(world, m_numbers, m_copies[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
 
     // Everything of the world that a save needs, as a copy or, with view, as
     // pointers into the columns. Goes through to where the rules can run.
