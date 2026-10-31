@@ -25,6 +25,7 @@ test_ecs = executable(
   'test_ecs',
   sources: [
     'ecs/test_resource.cpp',
+    'ecs/test_save.cpp',
     'ecs/test_relation.cpp',
     'ecs/test_scheduler.cpp',
     'ecs/test_world.cpp',
@@ -41,6 +42,11 @@ test('ECS Tests', test_ecs, env: test_env, timeout: test_timeout)
 executable(
   'perf_ecs_commands',
   sources: ['ecs/perf_commands.cpp'],
+  dependencies: [sc_dep],
+)
+executable(
+  'perf_ecs_save',
+  sources: ['ecs/perf_save.cpp'],
   dependencies: [sc_dep],
 )
 executable(

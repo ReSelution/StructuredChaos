@@ -902,6 +902,33 @@ namespace sc::ecs {
 
     [[nodiscard]] bool hasRemoveHooks() const noexcept { return !m_removeHooked.empty(); }
 
+    // Every column of the world, in the order they were made. For what goes
+    // through all of them with nothing running next to it, as a save.
+    [[nodiscard]] std::span<internal::ColumnBase *const> columns() const noexcept {
+      return m_columnList.first(m_columnCount.load(std::memory_order_acquire));
+    }
+
+    // What the entities of the world are, see EntityAllocator::save.
+    void saveEntities(internal::AllocatorState &state) const { m_entities.save(state); }
+
+    // Takes on such a state in a world that has made no entity. False for one
+    // that does not hold together, see EntityAllocator::restore. A set of
+    // components gets a new area for its next entity, past those of the state.
+    //
+    // TODO: the sets are not restored, as setIndex follows the order of first
+    // use, which another build may change. So a set made anew does not take up
+    // the free indices of its old area, and its entities lie apart from the
+    // old ones. Saving the area of a set needs a stable name per set.
+    [[nodiscard]] bool restoreEntities(const internal::AllocatorState &state) {
+      if (!m_entities.restore(state)) {
+        return false;
+      }
+      for (const internal::AllocatorState::Area &area: state.areas) {
+        m_nextArea = std::max(m_nextArea, area.number + 1);
+      }
+      return true;
+    }
+
     // Keeps track of when the component of an entity was last added or may
     // have been changed, for Changed<Component> in loops and queries: a tick
     // of the clock of the world for every 64 entities of a page, so a change
@@ -923,7 +950,7 @@ namespace sc::ecs {
     // system that remembers it after its run sees what came after. Starts at
     // 1, after the tick of components that never changed.
     [[nodiscard]] uint32_t tick() const noexcept { return m_clock.load(std::memory_order_relaxed); }
-    uint32_t advanceTick() noexcept { return m_clock.fetch_add(1, std::memory_order_relaxed) + 1; }
+    uint32_t advanceTick(uint32_t by = 1) noexcept { return m_clock.fetch_add(by, std::memory_order_relaxed) + by; }
 
     // For the scheduler: counts a stage that runs its systems on the pool for
     // as long as the result exists, if parallel, see assertAlone. Nothing in

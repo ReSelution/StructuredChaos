@@ -1,0 +1,1708 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <latch>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "sc/ecs/save.hpp"
+#include "sc/ecs/scheduler.hpp"
+#include "sc/io/codec.hpp"
+#include "sc/io/file_reader.hpp"
+#include "sc/threading/threading.hpp"
+
+namespace {
+
+  using sc::ecs::Entity;
+  using sc::ecs::LoadError;
+  using sc::ecs::loadWorld;
+  using sc::ecs::PAGE_SIZE;
+  using sc::ecs::SaveSchema;
+  using sc::ecs::World;
+  using sc::ecs::WorldSaver;
+
+  struct Position {
+    float x;
+    float y;
+  };
+  struct Health {
+    int32_t value;
+  };
+  struct Target {
+    Entity entity;
+  };
+  struct Marked {};
+  struct Npc {
+    int32_t important;
+  };
+  struct Temporary {};
+  struct Particle {
+    std::string name;
+  };
+  struct Unnamed {
+    int32_t value;
+  };
+
+  std::vector<std::byte> save(World &world, const SaveSchema &schema,
+                              const sc::io::Codec &codec = sc::io::defaultCodec()) {
+    WorldSaver saver{schema, codec};
+    saver.snapshot(world);
+    std::vector<std::byte> image(saver.maxImageBytes());
+    image.resize(saver.writeTo(image));
+    return image;
+  }
+
+  SaveSchema basicSchema() {
+    SaveSchema schema;
+    schema.bytes<Position>("test/position", 1);
+    schema.bytes<Health>("test/health", 1);
+    schema.bytes<Target>("test/target", 1);
+    schema.bytes<Marked>("test/marked", 1);
+    return schema;
+  }
+
+  // Full pages, pages with holes, destroyed entities, tags and handles.
+  std::vector<Entity> fillWorld(World &world, uint32_t count = (3 * PAGE_SIZE) + 100) {
+    std::vector<Entity> entities;
+    for (uint32_t i = 0; i < count; ++i) {
+      entities.push_back(world.create());
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      world.emplace<Position>(entities[i], static_cast<float>(i), 1.0f);
+      if (i % 3 == 0) {
+        world.emplace<Health>(entities[i], static_cast<int32_t>(i));
+      }
+      if (i % 5 == 0) {
+        world.emplace<Target>(entities[i], entities[i / 2]);
+      }
+      if (i % 64 == 0) {
+        world.emplace<Marked>(entities[i]);
+      }
+    }
+    std::vector<Entity> living;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (i % 7 == 6) {
+        world.destroy(entities[i]);
+      } else {
+        living.push_back(entities[i]);
+      }
+    }
+    return living;
+  }
+
+  void checkSameWorld(World &from, World &to, std::span<const Entity> living) {
+    CHECK(to.alive() == from.alive());
+    bool same = true;
+    for (const Entity entity: living) {
+      same = same && to.valid(entity);
+      same = same && to.contains<Position>(entity) == from.contains<Position>(entity);
+      same = same && to.contains<Health>(entity) == from.contains<Health>(entity);
+      same = same && to.contains<Target>(entity) == from.contains<Target>(entity);
+      same = same && to.contains<Marked>(entity) == from.contains<Marked>(entity);
+      if (from.contains<Position>(entity)) {
+        same = same && std::as_const(to).get<Position>(entity).x == std::as_const(from).get<Position>(entity).x;
+      }
+      if (from.contains<Health>(entity)) {
+        same = same && std::as_const(to).get<Health>(entity).value == std::as_const(from).get<Health>(entity).value;
+      }
+      if (from.contains<Target>(entity)) {
+        same = same && std::as_const(to).get<Target>(entity).entity == std::as_const(from).get<Target>(entity).entity;
+      }
+    }
+    CHECK(same);
+  }
+
+} // namespace
+
+TEST_CASE("a saved world comes back the same", "[ecs][save]") {
+  sc::threading::init();
+  const auto place = GENERATE(Catch::Generators::range(size_t{0}, sc::io::builtInCodecs().size()));
+  const sc::io::Codec &codec = *sc::io::builtInCodecs()[place];
+  const SaveSchema schema = basicSchema();
+  World from;
+  const std::vector<Entity> living = fillWorld(from);
+  const std::vector<std::byte> image = save(from, schema, codec);
+
+  World to;
+  const auto loaded = loadWorld(to, schema, image);
+  REQUIRE(loaded.has_value());
+  checkSameWorld(from, to, living);
+
+  SECTION("what was destroyed stays invalid") {
+    size_t seen = 0;
+    to.each<Position>([&](const Position &) { ++seen; });
+    CHECK(seen == living.size());
+  }
+  SECTION("the loaded world goes on: handles in components, new entities, destroy") {
+    const Entity entity = living[10];
+    if (to.contains<Target>(entity)) {
+      CHECK(to.valid(std::as_const(to).get<Target>(entity).entity));
+    }
+    const Entity fresh = to.create();
+    CHECK(to.valid(fresh));
+    CHECK(std::ranges::find(living, fresh) == living.end());
+    to.emplace<Position>(fresh, 5.0f, 5.0f);
+    CHECK(std::as_const(to).get<Position>(fresh).x == 5.0f);
+    to.destroy(entity);
+    CHECK_FALSE(to.valid(entity));
+  }
+  SECTION("a set of components made after loading gets an area of its own") {
+    const Entity fresh = to.create<Position>();
+    CHECK(to.valid(fresh));
+    CHECK_FALSE(std::ranges::any_of(living, [&](Entity entity) { return entity == fresh; }));
+  }
+}
+
+TEST_CASE("an empty world saves and loads", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  World from;
+  const std::vector<std::byte> image = save(from, schema);
+  World to;
+  REQUIRE(loadWorld(to, schema, image).has_value());
+  CHECK(to.alive() == 0);
+  const Entity entity = to.create();
+  CHECK(to.valid(entity));
+}
+
+TEST_CASE("a saver takes one snapshot after the other", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  World from;
+  std::vector<Entity> living = fillWorld(from);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  for (int round = 0; round < 3; ++round) {
+    saver.snapshot(from);
+    from.emplace<Position>(from.create(), 1.0f, 2.0f);
+    std::vector<std::byte> image(saver.maxImageBytes());
+    image.resize(saver.writeTo(image));
+    from.get<Position>(living[0]).x = static_cast<float>(round + 1000);
+    World to;
+    REQUIRE(loadWorld(to, schema, image).has_value());
+    // What came after the snapshot is not in it.
+    CHECK(to.alive() == from.alive() - 1);
+    CHECK(std::as_const(to).get<Position>(living[0]).x == (round == 0 ? 0.0f : static_cast<float>(round + 999)));
+  }
+  saver.release();
+  std::vector<std::byte> image(sizeof(sc::ecs::internal::SaveHeader));
+  CHECK_THROWS_AS(saver.writeTo(image), std::logic_error);
+}
+
+TEST_CASE("writeTo twice writes the same save", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema = basicSchema();
+  schema.skipEntitiesWith<Temporary>();
+  World from;
+  fillWorld(from);
+  from.emplace<Temporary>(from.create());
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  saver.snapshot(from);
+  std::vector<std::byte> first(saver.maxImageBytes());
+  first.resize(saver.writeTo(first));
+  std::vector<std::byte> second(saver.maxImageBytes());
+  second.resize(saver.writeTo(second));
+  CHECK(first == second);
+}
+
+TEST_CASE("a component with entities the schema does not name stops a snapshot", "[ecs][save]") {
+  const SaveSchema schema = basicSchema();
+  World world;
+  const Entity entity = world.create();
+  world.emplace<Unnamed>(entity, 1);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  CHECK_THROWS_AS(saver.snapshot(world), std::logic_error);
+
+  SECTION("not once they are gone") {
+    world.erase<Unnamed>(entity);
+    CHECK_NOTHROW(saver.snapshot(world));
+  }
+}
+
+TEST_CASE("a schema refuses what it has already", "[ecs][save]") {
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  CHECK_THROWS_AS(schema.bytes<Position>("test/other", 1), std::logic_error);
+  CHECK_THROWS_AS(schema.bytes<Health>("test/position", 1), std::logic_error);
+  CHECK_THROWS_AS(schema.bytes<Health>("", 1), std::logic_error);
+  CHECK_THROWS_AS(schema.skip<Position>(), std::logic_error);
+  CHECK_THROWS_AS(schema.dropOnLoad("test/position"), std::logic_error);
+}
+
+TEST_CASE("loading into a world that was used throws", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  World from;
+  fillWorld(from, 10);
+  const std::vector<std::byte> image = save(from, schema);
+  World used;
+  static_cast<void>(used.create());
+  CHECK_THROWS_AS(static_cast<void>(loadWorld(used, schema, image)), std::logic_error);
+}
+
+TEST_CASE("skip keeps a component out of a save", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema = basicSchema();
+  schema.skip<Particle>();
+  World from;
+  const Entity entity = from.create();
+  from.emplace<Position>(entity, 1.0f, 1.0f);
+  from.emplace<Particle>(entity, std::string("spark"));
+  const std::vector<std::byte> image = save(from, schema);
+  World to;
+  REQUIRE(loadWorld(to, schema, image).has_value());
+  CHECK(to.valid(entity));
+  CHECK(to.contains<Position>(entity));
+  CHECK_FALSE(to.contains<Particle>(entity));
+}
+
+TEST_CASE("skipOn and skipIf keep a component of some entities out", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  auto rules = schema.bytes<Position>("test/position", 1);
+  schema.bytes<Npc>("test/npc", 1);
+  schema.bytes<Health>("test/health", 1).skipIf([](Entity, const Health &health) { return health.value == 100; });
+  rules.skipOn<Npc>();
+
+  World from;
+  std::vector<Entity> npcs;
+  std::vector<Entity> others;
+  for (uint32_t i = 0; i < PAGE_SIZE + 10; ++i) {
+    const Entity entity = from.create();
+    from.emplace<Position>(entity, 1.0f, 2.0f);
+    from.emplace<Health>(entity, i % 2 == 0 ? 100 : 50);
+    if (i % 2 == 0) {
+      from.emplace<Npc>(entity, 0);
+      npcs.push_back(entity);
+    } else {
+      others.push_back(entity);
+    }
+  }
+  const std::vector<std::byte> image = save(from, schema);
+  World to;
+  REQUIRE(loadWorld(to, schema, image).has_value());
+  for (const Entity entity: npcs) {
+    REQUIRE(to.valid(entity));
+    REQUIRE(to.contains<Npc>(entity));
+    REQUIRE_FALSE(to.contains<Position>(entity));
+    REQUIRE_FALSE(to.contains<Health>(entity));
+  }
+  for (const Entity entity: others) {
+    REQUIRE(to.contains<Position>(entity));
+    REQUIRE(std::as_const(to).get<Health>(entity).value == 50);
+  }
+  // The world that was saved heard of none of it.
+  CHECK(from.contains<Position>(npcs[0]));
+}
+
+TEST_CASE("left out entities are as if destroyed", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  schema.bytes<Target>("test/target", 1);
+
+  const bool byTag = GENERATE(false, true);
+  const int way = GENERATE(0, 1);
+  std::vector<Entity> gone;
+  std::vector<Entity> kept;
+  World from;
+  for (uint32_t i = 0; i < 200; ++i) {
+    const Entity entity = from.create();
+    from.emplace<Position>(entity, static_cast<float>(i), 0.0f);
+    if (i % 2 == 0) {
+      gone.push_back(entity);
+    } else {
+      kept.push_back(entity);
+    }
+  }
+  if (byTag) {
+    schema.skipEntitiesWith<Temporary>();
+    for (const Entity entity: gone) {
+      from.emplace<Temporary>(entity);
+    }
+  } else if (way == 0) {
+    schema.bytes<Npc>("test/npc", 1);
+    schema.skipEntitiesIf<Npc>([](Entity, const Npc &npc) { return npc.important == 0; });
+    for (const Entity entity: gone) {
+      from.emplace<Npc>(entity, 0);
+    }
+  } else {
+    schema.skipEntitiesIf([&](Entity entity) { return std::ranges::find(gone, entity) != gone.end(); });
+  }
+  // A handle to one that goes must turn invalid, not point anywhere.
+  from.emplace<Target>(kept[0], gone[0]);
+
+  const size_t aliveBefore = from.alive();
+  const std::vector<std::byte> image = save(from, schema);
+  CHECK(from.alive() == aliveBefore);
+  CHECK(from.valid(gone[0]));
+
+  World to;
+  REQUIRE(loadWorld(to, schema, image).has_value());
+  CHECK(to.alive() == kept.size());
+  CHECK(std::ranges::none_of(gone, [&](Entity entity) { return to.valid(entity); }));
+  CHECK(std::ranges::all_of(kept, [&](Entity entity) { return to.valid(entity) && to.contains<Position>(entity); }));
+  CHECK_FALSE(to.valid(std::as_const(to).get<Target>(kept[0]).entity));
+
+  // Also once its index is handed out again.
+  std::vector<Entity> fresh;
+  for (size_t i = 0; i < gone.size(); ++i) {
+    fresh.push_back(to.create());
+  }
+  CHECK(std::ranges::none_of(gone, [&](Entity entity) { return to.valid(entity); }));
+  CHECK_FALSE(to.contains<Position>(fresh[0]));
+}
+
+TEST_CASE("a test function that throws stops the save and leaves the world alone", "[ecs][save]") {
+  sc::threading::init();
+  World world;
+  const Entity entity = world.create();
+  world.emplace<Position>(entity, 1.0f, 1.0f);
+  const auto thrower = [](auto &&...) -> bool { throw std::runtime_error("test"); };
+
+  SECTION("in the snapshot") {
+    SaveSchema schema;
+    schema.bytes<Position>("test/position", 1);
+    schema.skipEntitiesIf([=](Entity) -> bool { return thrower(); });
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    CHECK_THROWS_AS(saver.snapshot(world), std::runtime_error);
+  }
+  SECTION("while writing") {
+    SaveSchema schema;
+    schema.bytes<Position>("test/position", 1).skipIf([=](Entity, const Position &) -> bool { return thrower(); });
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    saver.snapshot(world);
+    CHECK_THROWS_AS(static_cast<void>(saver.maxImageBytes()), std::runtime_error);
+  }
+  CHECK(world.valid(entity));
+  CHECK(world.contains<Position>(entity));
+}
+
+TEST_CASE("loading with another schema", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  World from;
+  const std::vector<Entity> living = fillWorld(from, 100);
+  const std::vector<std::byte> image = save(from, schema);
+  World to;
+
+  SECTION("a component it does not name is an error") {
+    SaveSchema other;
+    other.bytes<Position>("test/position", 1);
+    other.bytes<Health>("test/health", 1);
+    other.bytes<Target>("test/target", 1);
+    const auto loaded = loadWorld(to, other, image);
+    REQUIRE_FALSE(loaded.has_value());
+    CHECK(loaded.error() == LoadError::UnknownComponent);
+  }
+  SECTION("unless it drops it") {
+    SaveSchema other;
+    other.bytes<Position>("test/position", 1);
+    other.bytes<Health>("test/health", 1);
+    other.bytes<Target>("test/target", 1);
+    other.dropOnLoad("test/marked");
+    REQUIRE(loadWorld(to, other, image).has_value());
+    CHECK(to.valid(living[0]));
+    CHECK(to.contains<Position>(living[0]));
+    CHECK_FALSE(to.contains<Marked>(living[0]));
+  }
+  SECTION("another version") {
+    SaveSchema other;
+    other.bytes<Position>("test/position", 2);
+    other.bytes<Health>("test/health", 1);
+    other.bytes<Target>("test/target", 1);
+    other.dropOnLoad("test/marked");
+    const auto loaded = loadWorld(to, other, image);
+    REQUIRE_FALSE(loaded.has_value());
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+  }
+  SECTION("another size") {
+    SaveSchema other;
+    other.bytes<Health>("test/position", 1);
+    other.bytes<Target>("test/health", 1);
+    other.bytes<Position>("test/target", 1);
+    other.dropOnLoad("test/marked");
+    const auto loaded = loadWorld(to, other, image);
+    REQUIRE_FALSE(loaded.has_value());
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+  }
+  SECTION("a component it names and the save has not is simply not there") {
+    SaveSchema other = basicSchema();
+    other.bytes<Npc>("test/npc", 1);
+    REQUIRE(loadWorld(to, other, image).has_value());
+    CHECK_FALSE(to.contains<Npc>(living[0]));
+  }
+  SECTION("a codec it was not given") {
+    const std::array<const sc::io::Codec *, 0> none{};
+    const auto loaded = loadWorld(to, schema, image, none);
+    REQUIRE_FALSE(loaded.has_value());
+    CHECK(loaded.error() == LoadError::UnknownCodec);
+  }
+}
+
+// Under ASan and UBSan in CI: nothing here may crash or read out of bounds.
+TEST_CASE("a damaged save is an error and never a crash", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  World from;
+  fillWorld(from, PAGE_SIZE + 100);
+  const std::vector<std::byte> good = save(from, schema);
+  REQUIRE(good.size() > sizeof(sc::ecs::internal::SaveHeader));
+  const auto loadOf = [&](std::span<const std::byte> image) {
+    World to;
+    return loadWorld(to, schema, image);
+  };
+
+  SECTION("nothing of it, or too little") {
+    CHECK(loadOf({}).error() == LoadError::NotASave);
+    CHECK(loadOf(std::span{good}.first(10)).error() == LoadError::NotASave);
+  }
+  SECTION("not a save") {
+    std::vector<std::byte> other = good;
+    other[0] ^= std::byte{0xFF};
+    CHECK(loadOf(other).error() == LoadError::NotASave);
+  }
+  SECTION("cut off anywhere") {
+    std::mt19937 generator(1); // NOLINT(bugprone-random-generator-seed)
+    std::uniform_int_distribution<size_t> at(0, good.size() - 1);
+    for (int i = 0; i < 200; ++i) {
+      CHECK_FALSE(loadOf(std::span{good}.first(at(generator))).has_value());
+    }
+  }
+  SECTION("longer than it says") {
+    std::vector<std::byte> longer = good;
+    longer.push_back(std::byte{0});
+    CHECK(loadOf(longer).error() == LoadError::Damaged);
+  }
+  SECTION("every byte of the header") {
+    for (size_t at = 8; at < sizeof(sc::ecs::internal::SaveHeader); ++at) {
+      std::vector<std::byte> bad = good;
+      bad[at] ^= std::byte{0x40};
+      CHECK(loadOf(bad).error() == LoadError::Damaged);
+    }
+  }
+  SECTION("bits flipped anywhere") {
+    std::mt19937 generator(2); // NOLINT(bugprone-random-generator-seed)
+    std::uniform_int_distribution<size_t> at(sizeof(sc::ecs::internal::SaveHeader), good.size() - 1);
+    for (int i = 0; i < 300; ++i) {
+      std::vector<std::byte> bad = good;
+      bad[at(generator)] ^= static_cast<std::byte>(1u << (i % 8));
+      CHECK(loadOf(bad).error() == LoadError::Damaged);
+    }
+  }
+}
+
+namespace {
+
+  // A save with a meta block of our making and every checksum right, to get
+  // past them to the checks behind: what a file made on purpose looks like.
+  struct Forged {
+    std::vector<std::byte> frames;
+    std::vector<std::byte> meta;
+
+    [[nodiscard]] std::vector<std::byte> image() const {
+      using sc::ecs::internal::hashOf;
+      sc::ecs::internal::SaveHeader header{
+          .magic = sc::ecs::internal::SAVE_MAGIC,
+          .format = sc::ecs::internal::FORMAT_VERSION,
+          .metaCodec = sc::io::NONE_CODEC_ID,
+          .indexBits = sc::ecs::INDEX_BITS,
+          .pageBits = sc::ecs::PAGE_BITS,
+          .metaOffset = sizeof(header) + frames.size(),
+          .metaPacked = meta.size(),
+          .metaRaw = meta.size(),
+          .metaHash = hashOf(meta),
+          .fileBytes = sizeof(header) + frames.size() + meta.size(),
+          .headerHash = 0,
+      };
+      header.headerHash = hashOf(std::as_bytes(std::span{&header, 1}).first(sizeof(header) - sizeof(uint64_t)));
+      std::vector<std::byte> out(sizeof(header));
+      std::memcpy(out.data(), &header, sizeof(header));
+      out.insert(out.end(), frames.begin(), frames.end());
+      out.insert(out.end(), meta.begin(), meta.end());
+      return out;
+    }
+  };
+
+  // One page of one area, all of it living but what is in free.
+  struct ForgedSave {
+    std::vector<uint32_t> free;
+    std::vector<uint32_t> frameNumbers{0};
+    uint64_t raw = sizeof(Health) * PAGE_SIZE;
+    uint64_t offset = sizeof(sc::ecs::internal::SaveHeader);
+    uint64_t packed = sizeof(Health) * PAGE_SIZE;
+    uint32_t codec = sc::io::NONE_CODEC_ID;
+    uint32_t flags = sc::ecs::internal::FRAME_FULL;
+    uint64_t valueBytes = sizeof(Health);
+    uint64_t pageCountAsked = 1;
+
+    [[nodiscard]] std::vector<std::byte> image() const {
+      Forged forged;
+      forged.frames.resize(sizeof(Health) * PAGE_SIZE);
+      sc::ecs::internal::MetaWriter writer{forged.meta};
+      writer.put<uint64_t>(pageCountAsked);
+      writer.put<uint64_t>(1);
+      writer.put<uint32_t>(0);
+      writer.put<uint16_t>(0);
+      const std::vector<uint32_t> generations(PAGE_SIZE, 0);
+      writer.putAll<uint32_t>(generations);
+      writer.put<uint32_t>(0);
+      writer.put<uint32_t>(1);
+      writer.put<uint64_t>(free.size());
+      writer.putAll<uint32_t>(free);
+      const std::string name = "test/health";
+      writer.put<uint64_t>(1);
+      writer.put<uint64_t>(name.size());
+      writer.putBytes(std::as_bytes(std::span{name}));
+      writer.put<uint32_t>(1);
+      writer.put<uint32_t>(0);
+      writer.put<uint64_t>(valueBytes);
+      writer.put<uint64_t>(frameNumbers.size());
+      const uint64_t hash = sc::ecs::internal::hashOf(
+          std::span{forged.frames}.first(std::min<size_t>(static_cast<size_t>(packed), forged.frames.size())));
+      for (const uint32_t number: frameNumbers) {
+        writer.put<uint32_t>(0);
+        writer.put<uint32_t>(number);
+        writer.put<uint32_t>(codec);
+        writer.put<uint32_t>(flags);
+        writer.put<uint64_t>(offset);
+        writer.put<uint64_t>(packed);
+        writer.put<uint64_t>(raw);
+        writer.put<uint64_t>(hash);
+      }
+      return forged.image();
+    }
+  };
+
+} // namespace
+
+TEST_CASE("a save made on purpose with right checksums is refused", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Health>("test/health", 1);
+  const auto loadOf = [&](const ForgedSave &forged) {
+    World to;
+    return loadWorld(to, schema, forged.image());
+  };
+  ForgedSave forged;
+  REQUIRE(loadOf(forged).has_value());
+
+  SECTION("a page loaded twice") { forged.frameNumbers = {0, 0}; }
+  SECTION("a component on a page nobody has") { forged.frameNumbers = {5}; }
+  SECTION("a component on a free index") { forged.free = {17}; }
+  SECTION("more bytes than the mask has components") { forged.raw += sizeof(Health); }
+  SECTION("fewer bytes than the mask has components") { forged.raw -= sizeof(Health); }
+  SECTION("a block past the end") { forged.packed = uint64_t{1} << 40; }
+  SECTION("a block whose end overflows") { forged.packed = ~uint64_t{0} - 8; }
+  SECTION("a block in front of the frames") { forged.offset = 8; }
+  SECTION("a flag nobody knows") { forged.flags = 0x80; }
+  SECTION("a page count far beyond what is there") { forged.pageCountAsked = uint64_t{1} << 40; }
+  CHECK(loadOf(forged).error() == LoadError::Damaged);
+}
+
+TEST_CASE("a save of a codec not given is refused by frame", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Health>("test/health", 1);
+  ForgedSave forged;
+  forged.codec = sc::io::FIRST_CUSTOM_CODEC_ID;
+  World to;
+  CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::UnknownCodec);
+}
+
+TEST_CASE("a component size in a save that does not fit is refused", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Health>("test/health", 1);
+  ForgedSave forged;
+  forged.valueBytes = 8;
+  World to;
+  CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::ComponentMismatch);
+}
+
+namespace {
+
+  using sc::ecs::SaveCopy;
+
+  void trackAll(World &world) {
+    world.trackChanges<Position>();
+    world.trackChanges<Health>();
+    world.trackChanges<Target>();
+    world.trackChanges<Marked>();
+  }
+
+  std::vector<std::byte> written(WorldSaver &saver) {
+    std::vector<std::byte> image(saver.maxImageBytes());
+    image.resize(saver.writeTo(image));
+    return image;
+  }
+
+  // What a fresh saver with SaveCopy::Full makes of the world now.
+  std::vector<std::byte> fullImage(World &world, const SaveSchema &schema) {
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    saver.snapshot(world);
+    return written(saver);
+  }
+
+} // namespace
+
+TEST_CASE("SaveCopy::Changed writes the same save as SaveCopy::Full", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  World world;
+  trackAll(world);
+  std::vector<Entity> living = fillWorld(world);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  saver.snapshot(world, SaveCopy::Changed);
+  std::mt19937 generator(3); // NOLINT(bugprone-random-generator-seed)
+
+  for (int round = 0; round < 40; ++round) {
+    const auto some = [&] { return living[std::uniform_int_distribution<size_t>(0, living.size() - 1)(generator)]; };
+    switch (round % 8) {
+      case 0:
+        world.get<Position>(some()).x = static_cast<float>(round);
+        break;
+      case 1: {
+        const Entity entity = some();
+        if (world.contains<Health>(entity)) {
+          world.erase<Health>(entity);
+        } else {
+          world.emplace<Health>(entity, round);
+        }
+        break;
+      }
+      case 2: {
+        const Entity entity = some();
+        world.destroy(entity);
+        std::erase(living, entity);
+        break;
+      }
+      case 3: {
+        const Entity entity = world.create();
+        world.emplace<Position>(entity, 1.0f, static_cast<float>(round));
+        living.push_back(entity);
+        break;
+      }
+      case 4:
+        world.modify<Position>(some(), [&](Position &position) { position.y = static_cast<float>(round); });
+        break;
+      case 5:
+        world.each<Position>([&](Position &position) { position.x += 1.0f; });
+        break;
+      case 6:
+        world.emplaceOrReplace<Target>(some(), some());
+        break;
+      default: {
+        // The same slot gone and made again, between two snapshots.
+        const Entity entity = some();
+        if (world.contains<Target>(entity)) {
+          world.erase<Target>(entity);
+          world.emplace<Target>(entity, entity);
+        }
+        break;
+      }
+    }
+    if (round % 3 == 0) {
+      world.advanceTick();
+    }
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copyMatches(world));
+    CHECK(written(saver) == fullImage(world, schema));
+  }
+
+  World to;
+  REQUIRE(loadWorld(to, schema, fullImage(world, schema)).has_value());
+  checkSameWorld(world, to, living);
+}
+
+TEST_CASE("SaveCopy::Changed copies only what changed", "[ecs][save]") {
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  World world;
+  world.trackChanges<Position>();
+  std::vector<Entity> entities;
+  for (uint32_t i = 0; i < 2 * PAGE_SIZE; ++i) {
+    const Entity entity = world.create();
+    world.emplace<Position>(entity, static_cast<float>(i), 0.0f);
+    entities.push_back(entity);
+  }
+  const size_t allBytes = size_t{2} * PAGE_SIZE * sizeof(Position);
+  const size_t wordBytes = 64 * sizeof(Position);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(saver.copiedBytes() == allBytes);
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(saver.copiedBytes() == 0);
+
+  SECTION("a write takes its word") {
+    world.get<Position>(entities[0]).x = 5.0f;
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == wordBytes);
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == 0);
+  }
+  SECTION("reading takes nothing") {
+    const World &read = world;
+    static_cast<void>(read.get<Position>(entities[0]));
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == 0);
+  }
+  SECTION("a write in two words takes two") {
+    world.get<Position>(entities[0]).x = 5.0f;
+    world.get<Position>(entities[PAGE_SIZE + 64]).x = 5.0f;
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == 2 * wordBytes);
+  }
+  SECTION("an erase, which sets no tick, takes its word") {
+    world.erase<Position>(entities[0]);
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == wordBytes);
+    CHECK(saver.copyMatches(world));
+  }
+  SECTION("the last of a word erased takes nothing, and the mask is right") {
+    for (uint32_t i = 0; i < 64; ++i) {
+      world.erase<Position>(entities[i]);
+    }
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == 0);
+    CHECK(saver.copyMatches(world));
+  }
+  SECTION("a loop that writes takes all it goes through") {
+    world.each<Position>([](Position &) {});
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == allBytes);
+  }
+  SECTION("SaveCopy::Full takes all of it") {
+    saver.snapshot(world);
+    CHECK(saver.copiedBytes() == allBytes);
+  }
+  SECTION("release takes it back to the start") {
+    saver.release();
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == allBytes);
+  }
+  SECTION("another world takes all of it") {
+    World other;
+    other.trackChanges<Position>();
+    other.emplace<Position>(other.create(), 1.0f, 1.0f);
+    saver.snapshot(other, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == 64 * sizeof(Position));
+    CHECK(saver.copyMatches(other));
+    CHECK(written(saver) == fullImage(other, schema));
+  }
+  SECTION("after a test function threw, all of it") {
+    SaveSchema throwing;
+    throwing.bytes<Position>("test/position", 1);
+    throwing.skipEntitiesIf([](Entity) -> bool { throw std::runtime_error("test"); });
+    WorldSaver other{throwing, sc::io::defaultCodec()};
+    CHECK_THROWS_AS(other.snapshot(world, SaveCopy::Changed), std::runtime_error);
+    CHECK_THROWS_AS(other.snapshot(world, SaveCopy::Changed), std::runtime_error);
+  }
+}
+
+TEST_CASE("SaveCopy::Changed copies a column that does not track all of it", "[ecs][save]") {
+  const SaveSchema schema = basicSchema();
+  World world;
+  const std::vector<Entity> living = fillWorld(world, 100);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  saver.snapshot(world, SaveCopy::Changed);
+  const size_t all = saver.copiedBytes();
+  REQUIRE(all != 0);
+
+  world.get<Position>(living[0]).x = 5.0f;
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(saver.copiedBytes() == all);
+  CHECK(written(saver) == fullImage(world, schema));
+
+  SECTION("and all of it once more when it starts to track") {
+    world.trackChanges<Position>();
+    world.get<Position>(living[1]).x = 6.0f;
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == all);
+    CHECK(written(saver) == fullImage(world, schema));
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() < all);
+  }
+}
+
+TEST_CASE("SaveCopy::Changed follows pages that come and go", "[ecs][save]") {
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  World world;
+  world.trackChanges<Position>();
+  std::vector<Entity> entities;
+  for (uint32_t i = 0; i < 3 * PAGE_SIZE; ++i) {
+    const Entity entity = world.create();
+    world.emplace<Position>(entity, static_cast<float>(i), 0.0f);
+    entities.push_back(entity);
+  }
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  saver.snapshot(world, SaveCopy::Changed);
+
+  // The page in the middle goes.
+  for (uint32_t i = PAGE_SIZE; i < 2 * PAGE_SIZE; ++i) {
+    world.erase<Position>(entities[i]);
+  }
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(saver.copiedBytes() == 0);
+  CHECK(saver.copyMatches(world));
+  CHECK(written(saver) == fullImage(world, schema));
+
+  // And comes back, with values the buffer never held.
+  for (uint32_t i = PAGE_SIZE; i < 2 * PAGE_SIZE; ++i) {
+    world.emplace<Position>(entities[i], -1.0f, -1.0f);
+  }
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(saver.copiedBytes() == PAGE_SIZE * sizeof(Position));
+  CHECK(written(saver) == fullImage(world, schema));
+}
+
+TEST_CASE("SaveCopy::Changed keeps the rules of the schema", "[ecs][save]") {
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1).skipOn<Npc>();
+  schema.bytes<Npc>("test/npc", 1);
+  schema.bytes<Health>("test/health", 1).skipIf([](Entity, const Health &health) { return health.value == 0; });
+  schema.skipEntitiesWith<Temporary>();
+  World world;
+  world.trackChanges<Position>();
+  world.trackChanges<Npc>();
+  world.trackChanges<Health>();
+  std::vector<Entity> entities;
+  for (uint32_t i = 0; i < PAGE_SIZE; ++i) {
+    const Entity entity = world.create();
+    world.emplace<Position>(entity, static_cast<float>(i), 0.0f);
+    world.emplace<Health>(entity, static_cast<int32_t>(i % 2));
+    if (i % 5 == 0) {
+      world.emplace<Npc>(entity, 1);
+    }
+    entities.push_back(entity);
+  }
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(written(saver) == fullImage(world, schema));
+
+  world.get<Health>(entities[0]).value = 1;
+  world.emplace<Npc>(entities[1], 1);
+  world.emplace<Temporary>(entities[2]);
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(written(saver) == fullImage(world, schema));
+
+  world.erase<Temporary>(entities[2]);
+  world.erase<Npc>(entities[1]);
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(written(saver) == fullImage(world, schema));
+}
+
+TEST_CASE("a write the ticks do not show is found", "[ecs][save]") {
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  World world;
+  world.trackChanges<Position>();
+  const Entity entity = world.create();
+  world.emplace<Position>(entity, 1.0f, 1.0f);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(saver.copyMatches(world));
+
+  // What a reference kept from before the snapshot does.
+  auto &kept = world.get<Position>(entity);
+  saver.snapshot(world, SaveCopy::Changed);
+  kept.x = 2.0f;
+  CHECK_FALSE(saver.copyMatches(world));
+
+#ifndef NDEBUG
+  CHECK_THROWS_AS(saver.snapshot(world, SaveCopy::Changed), std::logic_error);
+#else
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK_FALSE(saver.copyMatches(world));
+#endif
+
+  // SaveCopy::Full is right whatever happened.
+  saver.snapshot(world);
+  CHECK(saver.copyMatches(world));
+}
+
+TEST_CASE("SaveCopy::Changed copies all of it when the last snapshot is too long ago", "[ecs][save]") {
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  World world;
+  world.trackChanges<Position>();
+  const Entity entity = world.create();
+  world.emplace<Position>(entity, 1.0f, 1.0f);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  saver.snapshot(world, SaveCopy::Changed);
+  const size_t all = saver.copiedBytes();
+
+  SECTION("just before") {
+    world.advanceTick((uint32_t{1} << 30) - 2);
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == 0);
+  }
+  SECTION("from there on") {
+    world.advanceTick(uint32_t{1} << 30);
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == all);
+  }
+  SECTION("across the overflow of the clock") {
+    world.advanceTick(uint32_t{3} << 30);
+    saver.snapshot(world, SaveCopy::Changed);
+    saver.snapshot(world, SaveCopy::Changed);
+    world.advanceTick(uint32_t{1} << 29);
+    world.advanceTick(uint32_t{1} << 28);
+    world.get<Position>(entity).x = 9.0f;
+    saver.snapshot(world, SaveCopy::Changed);
+    CHECK(saver.copiedBytes() == all);
+    CHECK(saver.copyMatches(world));
+  }
+}
+
+TEST_CASE("SaveCopy::Changed sees what systems and Commands do", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  World world;
+  trackAll(world);
+  const std::vector<Entity> living = fillWorld(world);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  saver.snapshot(world, SaveCopy::Changed);
+
+  SECTION("a system that writes") {
+    sc::ecs::Scheduler scheduler;
+    scheduler.addParallel<sc::ecs::Query<Position>>([](Position &position) { position.x += 1.0f; });
+    scheduler.run(world);
+  }
+  SECTION("Commands that add and remove") {
+    sc::ecs::Scheduler scheduler;
+    scheduler.addParallel([](Entity entity, sc::ecs::Commands commands, const Position &position) {
+      if (static_cast<uint32_t>(position.x) % 11 == 0) {
+        commands.erase<Position>(entity);
+      } else if (static_cast<uint32_t>(position.x) % 13 == 0) {
+        commands.emplaceOrReplace<Health>(entity, 7);
+      } else if (static_cast<uint32_t>(position.x) % 17 == 0) {
+        commands.destroy(entity);
+      }
+    });
+    scheduler.run(world);
+  }
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(saver.copyMatches(world));
+  CHECK(written(saver) == fullImage(world, schema));
+}
+
+namespace {
+
+  struct Inventory {
+    std::string owner;
+    std::vector<int32_t> items;
+  };
+
+  void writeInventory(const Inventory &inventory, sc::ecs::SaveWriter &writer) {
+    writer.putString(inventory.owner);
+    writer.put<uint64_t>(inventory.items.size());
+    writer.putBytes(std::as_bytes(std::span{inventory.items}));
+  }
+
+  Inventory readInventory(sc::ecs::SaveReader &reader) {
+    Inventory inventory;
+    inventory.owner = reader.getString();
+    const auto count = reader.get<uint64_t>();
+    const std::span<const std::byte> bytes = reader.getBytes(count * sizeof(int32_t));
+    inventory.items.resize(bytes.size() / sizeof(int32_t));
+    if (!bytes.empty()) {
+      std::memcpy(inventory.items.data(), bytes.data(), bytes.size());
+    }
+    return inventory;
+  }
+
+  // A string too long for the small string optimization: ASan finds it if a
+  // component stays behind or goes twice.
+  std::string ownerOf(uint32_t i) { return std::string(64, 'x') + std::to_string(i); }
+
+  std::vector<Entity> fillInventories(World &world, uint32_t count) {
+    std::vector<Entity> entities;
+    for (uint32_t i = 0; i < count; ++i) {
+      const Entity entity = world.create();
+      entities.push_back(entity);
+      if (i % 3 != 2) {
+        world.emplace<Inventory>(entity, ownerOf(i), std::vector<int32_t>(i % 7, static_cast<int32_t>(i)));
+      }
+    }
+    return entities;
+  }
+
+  void checkInventories(World &to, std::span<const Entity> entities) {
+    bool same = true;
+    for (uint32_t i = 0; i < entities.size(); ++i) {
+      same = same && to.contains<Inventory>(entities[i]) == (i % 3 != 2);
+      if (i % 3 != 2) {
+        const Inventory &inventory = std::as_const(to).get<Inventory>(entities[i]);
+        same = same && inventory.owner == ownerOf(i) && inventory.items.size() == i % 7;
+      }
+    }
+    CHECK(same);
+  }
+
+} // namespace
+
+TEST_CASE("a custom component comes back through its functions", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.custom<Inventory>("test/inventory", 1, writeInventory, readInventory);
+  World from;
+  const std::vector<Entity> entities = fillInventories(from, (2 * PAGE_SIZE) + 50);
+  const std::vector<std::byte> image = save(from, schema);
+  World to;
+  REQUIRE(loadWorld(to, schema, image).has_value());
+  checkInventories(to, entities);
+}
+
+TEST_CASE("a full page of a custom component", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.custom<Inventory>("test/inventory", 1, writeInventory, readInventory);
+  World from;
+  std::vector<Entity> entities;
+  for (uint32_t i = 0; i < PAGE_SIZE; ++i) {
+    const Entity entity = from.create();
+    from.emplace<Inventory>(entity, ownerOf(i), std::vector<int32_t>{});
+    entities.push_back(entity);
+  }
+  World to;
+  REQUIRE(loadWorld(to, schema, save(from, schema)).has_value());
+  CHECK(std::as_const(to).get<Inventory>(entities[PAGE_SIZE - 1]).owner == ownerOf(PAGE_SIZE - 1));
+}
+
+TEST_CASE("a custom component goes with SaveCopy::Changed and the rules", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.custom<Inventory>("test/inventory", 1, writeInventory, readInventory).skipOn<Npc>();
+  schema.bytes<Npc>("test/npc", 1);
+  schema.skipEntitiesWith<Temporary>();
+  World world;
+  world.trackChanges<Inventory>();
+  world.trackChanges<Npc>();
+  const std::vector<Entity> entities = fillInventories(world, 300);
+  world.emplace<Npc>(entities[0], 1);
+  world.emplace<Temporary>(entities[1]);
+
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(written(saver) == fullImage(world, schema));
+  // It is written anew every time, seen through the ticks or not.
+  world.get<Inventory>(entities[3]).owner = "changed";
+  saver.snapshot(world, SaveCopy::Changed);
+  CHECK(saver.copiedBytes() != 0);
+  CHECK(written(saver) == fullImage(world, schema));
+
+  World to;
+  REQUIRE(loadWorld(to, schema, fullImage(world, schema)).has_value());
+  CHECK_FALSE(to.contains<Inventory>(entities[0]));
+  CHECK(to.contains<Npc>(entities[0]));
+  CHECK_FALSE(to.valid(entities[1]));
+  CHECK(std::as_const(to).get<Inventory>(entities[3]).owner == "changed");
+}
+
+TEST_CASE("a schema refuses what a custom component cannot do", "[ecs][save]") {
+  SaveSchema schema;
+  auto rules = schema.custom<Inventory>("test/inventory", 1, writeInventory, readInventory);
+  CHECK_THROWS_AS(rules.skipIf([](Entity, const Inventory &) { return true; }), std::logic_error);
+  CHECK_THROWS_AS(schema.custom<Inventory>("test/other", 1, writeInventory, readInventory), std::logic_error);
+}
+
+TEST_CASE("a read function that fails is damage, with nothing left behind", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema good;
+  good.custom<Inventory>("test/inventory", 1, writeInventory, readInventory);
+  World from;
+  fillInventories(from, 300);
+  const std::vector<std::byte> image = save(from, good);
+  World to;
+
+  SECTION("reads past the end") {
+    SaveSchema schema;
+    schema.custom<Inventory>("test/inventory", 1, writeInventory, [](sc::ecs::SaveReader &reader) {
+      Inventory inventory = readInventory(reader);
+      static_cast<void>(reader.getBytes(uint64_t{1} << 40));
+      return inventory;
+    });
+    CHECK(loadWorld(to, schema, image).error() == LoadError::Damaged);
+  }
+  SECTION("leaves bytes over") {
+    SaveSchema schema;
+    schema.custom<Inventory>("test/inventory", 1, writeInventory, [](sc::ecs::SaveReader &reader) {
+      Inventory inventory;
+      inventory.owner = reader.getString();
+      return inventory;
+    });
+    CHECK(loadWorld(to, schema, image).error() == LoadError::Damaged);
+  }
+  SECTION("throws") {
+    SaveSchema schema;
+    int calls = 0;
+    schema.custom<Inventory>("test/inventory", 1, writeInventory, [&calls](sc::ecs::SaveReader &reader) {
+      if (++calls == 50) {
+        throw std::runtime_error("test");
+      }
+      return readInventory(reader);
+    });
+    CHECK(loadWorld(to, schema, image, sc::io::builtInCodecs(), 0).error() == LoadError::Damaged);
+  }
+  // Nothing made stays: the column has no component of the page.
+  if (const auto *const column = to.findColumn<Inventory>()) {
+    CHECK_FALSE(column->hasComponents());
+  }
+}
+
+TEST_CASE("a reader says no to sizes past its end", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema writing;
+  writing.custom<Inventory>(
+      "test/inventory", 1, [](const Inventory &, sc::ecs::SaveWriter &writer) { writer.put<uint64_t>(~uint64_t{0}); },
+      readInventory);
+  World from;
+  from.emplace<Inventory>(from.create(), ownerOf(1), std::vector<int32_t>{});
+  const std::vector<std::byte> image = save(from, writing);
+
+  const auto loaded = [&](auto read) {
+    SaveSchema schema;
+    schema.custom<Inventory>("test/inventory", 1, writeInventory, std::move(read));
+    World to;
+    return loadWorld(to, schema, image);
+  };
+  CHECK(loaded(readInventory).error() == LoadError::Damaged);
+  CHECK(loaded([](sc::ecs::SaveReader &reader) {
+          Inventory inventory;
+          inventory.owner = reader.getString();
+          return inventory;
+        }).error() == LoadError::Damaged);
+  CHECK(loaded([](sc::ecs::SaveReader &reader) {
+          static_cast<void>(reader.getEntities());
+          return Inventory{};
+        }).error() == LoadError::Damaged);
+}
+
+TEST_CASE("a custom component reads older versions itself", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema older;
+  older.custom<Inventory>(
+      "test/inventory", 1,
+      [](const Inventory &inventory, sc::ecs::SaveWriter &writer) { writer.putString(inventory.owner); },
+      [](sc::ecs::SaveReader &reader) { return Inventory{.owner = reader.getString(), .items = {}}; });
+  World from;
+  const Entity entity = from.create();
+  from.emplace<Inventory>(entity, ownerOf(9), std::vector<int32_t>{});
+  const std::vector<std::byte> image = save(from, older);
+
+  SECTION("an older one") {
+    SaveSchema newer;
+    newer.custom<Inventory>("test/inventory", 2, writeInventory, [](sc::ecs::SaveReader &reader) {
+      return reader.version() == 1 ? Inventory{.owner = reader.getString(), .items = {7}} : readInventory(reader);
+    });
+    World to;
+    REQUIRE(loadWorld(to, newer, image).has_value());
+    CHECK(std::as_const(to).get<Inventory>(entity).owner == ownerOf(9));
+    CHECK(std::as_const(to).get<Inventory>(entity).items == std::vector<int32_t>{7});
+  }
+  SECTION("not a newer one") {
+    SaveSchema oldest;
+    oldest.custom<Inventory>("test/inventory", 0, writeInventory, readInventory);
+    World to;
+    CHECK(loadWorld(to, oldest, image).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("not one that was bytes") {
+    SaveSchema bytes;
+    bytes.bytes<Health>("test/inventory", 1);
+    World to;
+    CHECK(loadWorld(to, bytes, image).error() == LoadError::ComponentMismatch);
+  }
+}
+
+namespace {
+
+  struct OldPosition {
+    float x;
+    float y;
+  };
+  struct OlderPosition {
+    double x;
+  };
+  struct NewPosition {
+    float x;
+    float y;
+    float z;
+  };
+
+} // namespace
+
+TEST_CASE("a component saved as bytes migrates from older layouts", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema old;
+  old.bytes<OldPosition>("test/position", 1);
+  const uint32_t count = GENERATE(uint32_t{100}, PAGE_SIZE, (2 * PAGE_SIZE) + 3);
+  World from;
+  std::vector<Entity> entities;
+  for (uint32_t i = 0; i < count; ++i) {
+    const Entity entity = from.create();
+    from.emplace<OldPosition>(entity, static_cast<float>(i), 2.0f);
+    entities.push_back(entity);
+  }
+  const std::vector<std::byte> image = save(from, old);
+  World to;
+
+  SECTION("through its function") {
+    SaveSchema now;
+    now.bytes<NewPosition>("test/position", 3)
+        .migrate<OlderPosition>(0,
+                                [](const OlderPosition &position) {
+                                  return NewPosition{.x = static_cast<float>(position.x), .y = 0.0f, .z = 0.0f};
+                                })
+        .migrate<OldPosition>(
+            1, [](const OldPosition &position) { return NewPosition{.x = position.x, .y = position.y, .z = 9.0f}; });
+    REQUIRE(loadWorld(to, now, image).has_value());
+    bool same = true;
+    for (uint32_t i = 0; i < count; ++i) {
+      const NewPosition &position = std::as_const(to).get<NewPosition>(entities[i]);
+      same = same && position.x == static_cast<float>(i) && position.y == 2.0f && position.z == 9.0f;
+    }
+    CHECK(same);
+    // And it is in the current layout from then on.
+    World again;
+    REQUIRE(loadWorld(again, now, save(to, now)).has_value());
+    CHECK(std::as_const(again).get<NewPosition>(entities[0]).z == 9.0f);
+  }
+  SECTION("not without one") {
+    SaveSchema now;
+    now.bytes<NewPosition>("test/position", 3);
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("not from a version it does not name") {
+    SaveSchema now;
+    now.bytes<NewPosition>("test/position", 3).migrate<OldPosition>(2, [](const OldPosition &) {
+      return NewPosition{};
+    });
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("not when the size is not what it says") {
+    SaveSchema now;
+    now.bytes<NewPosition>("test/position", 3).migrate<Health>(1, [](const Health &) { return NewPosition{}; });
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+  }
+}
+
+TEST_CASE("a schema refuses a migration from the current version or of a custom component", "[ecs][save]") {
+  SaveSchema schema;
+  auto bytes = schema.bytes<NewPosition>("test/position", 3);
+  CHECK_THROWS_AS(bytes.migrate<OldPosition>(3, [](const OldPosition &) { return NewPosition{}; }), std::logic_error);
+}
+
+namespace {
+
+  struct Weapon {};
+
+  SaveSchema relationSchema() {
+    SaveSchema schema;
+    sc::ecs::saveRelation<Weapon>(schema, "test/weapon", 1);
+    schema.bytes<Marked>("test/marked", 1);
+    return schema;
+  }
+
+  using Holder = sc::ecs::Relation<Weapon>;
+  using Holds = sc::ecs::Related<Weapon>;
+
+  std::vector<Entity> sourcesOf(const World &world, Entity target) { return world.get<Holds>(target).sources; }
+
+} // namespace
+
+TEST_CASE("a relation comes back with its lists in their order", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = relationSchema();
+  World from;
+  sc::ecs::relate<Weapon>(from, sc::ecs::Cascade::Destroy);
+  const Entity owner = from.create();
+  std::vector<Entity> weapons;
+  for (int i = 0; i < 20; ++i) {
+    weapons.push_back(from.create());
+    from.emplace<Holder>(weapons.back(), owner);
+  }
+  // Not in the order of the indices any more.
+  from.destroy(weapons[3]);
+  weapons.erase(weapons.begin() + 3);
+  const Entity late = from.create();
+  from.emplace<Holder>(late, owner);
+  weapons.push_back(late);
+  REQUIRE(sourcesOf(from, owner) == weapons);
+
+  World to;
+  const bool relatedFirst = GENERATE(true, false);
+  if (relatedFirst) {
+    sc::ecs::relate<Weapon>(to, sc::ecs::Cascade::Destroy);
+  }
+  REQUIRE(loadWorld(to, schema, save(from, schema)).has_value());
+  if (!relatedFirst) {
+    sc::ecs::relate<Weapon>(to, sc::ecs::Cascade::Destroy);
+  }
+  // No hook ran: it would have written every source a second time.
+  CHECK(sourcesOf(to, owner) == weapons);
+  CHECK(std::as_const(to).get<Holder>(weapons[0]).target == owner);
+
+  // The hooks go on from there.
+  const Entity another = to.create();
+  to.emplace<Holder>(another, owner);
+  CHECK(sourcesOf(to, owner).back() == another);
+  to.destroy(weapons[0]);
+  CHECK(sourcesOf(to, owner).front() == weapons[1]);
+  to.destroy(owner);
+  CHECK_FALSE(to.valid(another));
+  CHECK_FALSE(to.valid(weapons[1]));
+}
+
+TEST_CASE("a relation of entities that are left out", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema = relationSchema();
+  schema.skipEntitiesWith<Temporary>();
+  World from;
+  sc::ecs::relate<Weapon>(from, sc::ecs::Cascade::Destroy);
+  const Entity owner = from.create();
+  const Entity kept = from.create();
+  const Entity left = from.create();
+  const Entity after = from.create();
+  from.emplace<Holder>(kept, owner);
+  from.emplace<Holder>(left, owner);
+  from.emplace<Holder>(after, owner);
+
+  SECTION("a source goes out of the list of its target") {
+    from.emplace<Temporary>(left);
+    World to;
+    sc::ecs::relate<Weapon>(to, sc::ecs::Cascade::Destroy);
+    REQUIRE(loadWorld(to, schema, save(from, schema)).has_value());
+    CHECK_FALSE(to.valid(left));
+    CHECK(sourcesOf(to, owner) == std::vector<Entity>{kept, after});
+    CHECK(sourcesOf(from, owner).size() == 3);
+  }
+  SECTION("all sources gone leaves an empty list, as erasing them does") {
+    from.emplace<Temporary>(kept);
+    from.emplace<Temporary>(left);
+    from.emplace<Temporary>(after);
+    World to;
+    REQUIRE(loadWorld(to, schema, save(from, schema)).has_value());
+    CHECK(sourcesOf(to, owner).empty());
+  }
+  SECTION("a target gone leaves its sources without the relation, cascade or not") {
+    from.emplace<Temporary>(owner);
+    World to;
+    sc::ecs::relate<Weapon>(to, sc::ecs::Cascade::Destroy);
+    REQUIRE(loadWorld(to, schema, save(from, schema)).has_value());
+    CHECK_FALSE(to.valid(owner));
+    CHECK(to.alive() == 3);
+    CHECK(to.valid(kept));
+    CHECK_FALSE(to.contains<Holder>(kept));
+    // Still with the relation in the world that was saved.
+    CHECK(from.contains<Holder>(kept));
+  }
+  SECTION("the same with SaveCopy::Changed") {
+    from.trackChanges<Marked>();
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    saver.snapshot(from, SaveCopy::Changed);
+    CHECK(written(saver) == fullImage(from, schema));
+    from.emplace<Temporary>(left);
+    saver.snapshot(from, SaveCopy::Changed);
+    CHECK(written(saver) == fullImage(from, schema));
+  }
+}
+
+TEST_CASE("skipIfGone for a handle of ones own", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Target>("test/target", 1).skipIfGone([](const Target &target) { return target.entity; });
+  schema.skipEntitiesWith<Temporary>();
+  World from;
+  const Entity going = from.create();
+  const Entity staying = from.create();
+  from.emplace<Temporary>(going);
+  const Entity first = from.create();
+  const Entity second = from.create();
+  from.emplace<Target>(first, going);
+  from.emplace<Target>(second, staying);
+  World to;
+  REQUIRE(loadWorld(to, schema, save(from, schema)).has_value());
+  CHECK_FALSE(to.contains<Target>(first));
+  CHECK(std::as_const(to).get<Target>(second).entity == staying);
+}
+
+namespace {
+
+  struct SaveDir {
+    std::filesystem::path path;
+
+    SaveDir() :
+        path(std::filesystem::temp_directory_path() /
+             ("sc_save_test_" + std::to_string(reinterpret_cast<uintptr_t>(this)))) {
+      std::filesystem::create_directories(path);
+    }
+    ~SaveDir() {
+      std::error_code ignored;
+      std::filesystem::remove_all(path, ignored);
+    }
+    SaveDir(const SaveDir &) = delete;
+    SaveDir &operator=(const SaveDir &) = delete;
+  };
+
+  std::vector<std::byte> fileBytes(const std::filesystem::path &path) {
+    std::vector<std::byte> bytes(std::filesystem::file_size(path));
+    std::ifstream in(path, std::ios::binary);
+    in.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return bytes;
+  }
+
+} // namespace
+
+TEST_CASE("writeFile makes the same save as writeTo", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  const SaveDir directory;
+  const std::filesystem::path path = directory.path / "world.sav";
+  World from;
+  fillWorld(from);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  saver.snapshot(from);
+  const auto size = saver.writeFile(path);
+  REQUIRE(size.has_value());
+  CHECK(*size == std::filesystem::file_size(path));
+  CHECK(fileBytes(path) == written(saver));
+}
+
+TEST_CASE("write puts a save into a file while the game goes on", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  const SaveDir directory;
+  const std::filesystem::path path = directory.path / "world.sav";
+  World from;
+  const std::vector<Entity> living = fillWorld(from);
+  const float before = std::as_const(from).get<Position>(living[0]).x;
+
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  REQUIRE(saver.snapshot(from));
+  auto task = saver.write(path);
+  // What the game does from here on is not in that save.
+  from.get<Position>(living[0]).x = before + 100.0f;
+  const auto result = task.get();
+  REQUIRE(result.has_value());
+  saver.waitUntilWritten();
+  CHECK_FALSE(saver.writing());
+
+  sc::io::FileReader files;
+  bool loaded = false;
+  files.read(path.string(), [&](sc::io::FileResult file) {
+    REQUIRE(file.has_value());
+    CHECK(file->size == *result);
+    World to;
+    REQUIRE(loadWorld(to, schema, file->bytes()).has_value());
+    CHECK(std::as_const(to).get<Position>(living[0]).x == before);
+    loaded = true;
+  });
+  while (files.pending() != 0) {
+    files.wait();
+  }
+  CHECK(loaded);
+}
+
+TEST_CASE("snapshot waits its turn while write is on its way", "[ecs][save]") {
+  sc::threading::init();
+  std::latch started{1};
+  std::latch goOn{1};
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1).skipIf([&](Entity, const Position &) {
+    started.count_down();
+    goOn.wait();
+    return false;
+  });
+  const SaveDir directory;
+  World world;
+  const Entity entity = world.create();
+  world.emplace<Position>(entity, 1.0f, 2.0f);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  REQUIRE(saver.snapshot(world));
+  auto task = saver.write(directory.path / "world.sav");
+  started.wait();
+
+  CHECK(saver.writing());
+  world.get<Position>(entity).x = 9.0f;
+  CHECK_FALSE(saver.snapshot(world));
+  CHECK_THROWS_AS(saver.write(directory.path / "other.sav"), std::logic_error);
+
+  goOn.count_down();
+  REQUIRE(task.get().has_value());
+  saver.waitUntilWritten();
+  CHECK(saver.snapshot(world));
+}
+
+TEST_CASE("a write that is dropped before it ran does not hold the saver up", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  const SaveDir directory;
+  World world;
+  fillWorld(world, 10);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  REQUIRE(saver.snapshot(world));
+  // Every thread of the lane is busy, so it stays in the queue.
+  const size_t threads = sc::threading::backgroundThreadCount();
+  std::latch running{static_cast<std::ptrdiff_t>(threads)};
+  std::latch goOn{1};
+  std::vector<sc::threading::BackgroundTask<void>> blockers;
+  for (size_t i = 0; i < threads; ++i) {
+    blockers.push_back(sc::threading::spawn([&] {
+      running.count_down();
+      goOn.wait();
+    }));
+  }
+  running.wait();
+  {
+    auto task = saver.write(directory.path / "world.sav");
+    CHECK(saver.writing());
+    task.cancel();
+  }
+  goOn.count_down();
+  for (auto &blocker: blockers) {
+    blocker.wait();
+  }
+  saver.waitUntilWritten();
+  CHECK_FALSE(saver.writing());
+  CHECK_FALSE(std::filesystem::exists(directory.path / "world.sav"));
+}
+
+TEST_CASE("an error on the way to the file comes back and leaves the old one", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  const SaveDir directory;
+  World world;
+  fillWorld(world, 10);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  REQUIRE(saver.snapshot(world));
+  SECTION("write") {
+    auto task = saver.write(directory.path / "none" / "world.sav");
+    CHECK_FALSE(task.get().has_value());
+  }
+  SECTION("writeFile") { CHECK_FALSE(saver.writeFile(directory.path / "none" / "world.sav").has_value()); }
+  SECTION("saveNow") { CHECK_FALSE(saver.saveNow(world, directory.path / "none" / "world.sav").has_value()); }
+  saver.waitUntilWritten();
+  CHECK_FALSE(saver.writing());
+}
+
+TEST_CASE("saveNow saves the world on all threads", "[ecs][save]") {
+  sc::threading::init();
+  const SaveDir directory;
+  const std::filesystem::path path = directory.path / "world.sav";
+
+  SECTION("what comes back is the same") {
+    const auto place = GENERATE(Catch::Generators::range(size_t{0}, sc::io::builtInCodecs().size()));
+    const SaveSchema schema = basicSchema();
+    World from;
+    const std::vector<Entity> living = fillWorld(from);
+    WorldSaver saver{schema, *sc::io::builtInCodecs()[place]};
+    const auto size = saver.saveNow(from, path);
+    REQUIRE(size.has_value());
+    CHECK(*size == std::filesystem::file_size(path));
+    CHECK(saver.copiedBytes() == 0);
+    World to;
+    REQUIRE(loadWorld(to, schema, fileBytes(path)).has_value());
+    checkSameWorld(from, to, living);
+  }
+  SECTION("with the rules, relations and custom components") {
+    SaveSchema schema;
+    schema.custom<Inventory>("test/inventory", 1, writeInventory, readInventory);
+    schema.bytes<Position>("test/position", 1).skipIf([](Entity, const Position &position) {
+      return position.x < 0.0f;
+    });
+    schema.skipEntitiesWith<Temporary>();
+    sc::ecs::saveRelation<Weapon>(schema, "test/weapon", 1);
+    World from;
+    sc::ecs::relate<Weapon>(from, sc::ecs::Cascade::Destroy);
+    const std::vector<Entity> entities = fillInventories(from, PAGE_SIZE + 10);
+    from.emplace<Position>(entities[0], 1.0f, 1.0f);
+    from.emplace<Position>(entities[1], -1.0f, 1.0f);
+    from.emplace<Temporary>(entities[2]);
+    from.emplace<Holder>(entities[3], entities[0]);
+    from.emplace<Holder>(entities[4], entities[0]);
+    from.emplace<Temporary>(entities[4]);
+
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    REQUIRE(saver.saveNow(from, path).has_value());
+    World to;
+    REQUIRE(loadWorld(to, schema, fileBytes(path)).has_value());
+    CHECK(to.contains<Position>(entities[0]));
+    CHECK_FALSE(to.contains<Position>(entities[1]));
+    CHECK_FALSE(to.valid(entities[2]));
+    CHECK(sourcesOf(to, entities[0]) == std::vector<Entity>{entities[3]});
+    CHECK(std::as_const(to).get<Inventory>(entities[6]).owner == ownerOf(6));
+  }
+  SECTION("what the snapshot before it took stays out of it") {
+    const SaveSchema schema = basicSchema();
+    World from;
+    const std::vector<Entity> living = fillWorld(from);
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    REQUIRE(saver.snapshot(from));
+    from.get<Position>(living[0]).x = 77.0f;
+    REQUIRE(saver.saveNow(from, path).has_value());
+    World to;
+    REQUIRE(loadWorld(to, schema, fileBytes(path)).has_value());
+    CHECK(std::as_const(to).get<Position>(living[0]).x == 77.0f);
+
+    // Its pages pointed into the columns: nothing may be left of that.
+    std::vector<std::byte> image(sizeof(sc::ecs::internal::SaveHeader));
+    CHECK_THROWS_AS(saver.writeTo(image), std::logic_error);
+    REQUIRE(saver.snapshot(from, SaveCopy::Changed));
+    CHECK(saver.copiedBytes() != 0);
+    CHECK(saver.copyMatches(from));
+    CHECK(written(saver) == fullImage(from, schema));
+  }
+  SECTION("a save on the way goes first") {
+    const SaveSchema schema = basicSchema();
+    World from;
+    fillWorld(from);
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    REQUIRE(saver.snapshot(from));
+    auto task = saver.write(directory.path / "first.sav");
+    REQUIRE(saver.saveNow(from, path).has_value());
+    REQUIRE(task.get().has_value());
+    CHECK(std::filesystem::exists(directory.path / "first.sav"));
+  }
+  SECTION("a test function that throws comes out, and no file") {
+    SaveSchema schema;
+    schema.bytes<Position>("test/position", 1).skipIf([](Entity, const Position &) -> bool {
+      throw std::runtime_error("test");
+    });
+    World from;
+    from.emplace<Position>(from.create(), 1.0f, 1.0f);
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    CHECK_THROWS_AS(static_cast<void>(saver.saveNow(from, path)), std::runtime_error);
+    CHECK_FALSE(std::filesystem::exists(path));
+  }
+  SECTION("not the whole of a frame fits a codec that grows: stored as it is") {
+    SaveSchema schema;
+    schema.bytes<Position>("test/position", 1);
+    World from;
+    std::mt19937 generator(5); // NOLINT(bugprone-random-generator-seed)
+    std::uniform_real_distribution<float> any(-1000.0f, 1000.0f);
+    std::vector<Entity> entities;
+    for (uint32_t i = 0; i < PAGE_SIZE; ++i) {
+      entities.push_back(from.create());
+      from.emplace<Position>(entities.back(), any(generator), any(generator));
+    }
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    REQUIRE(saver.saveNow(from, path).has_value());
+    World to;
+    REQUIRE(loadWorld(to, schema, fileBytes(path)).has_value());
+    CHECK(std::as_const(to).get<Position>(entities[9]).x == std::as_const(from).get<Position>(entities[9]).x);
+  }
+}

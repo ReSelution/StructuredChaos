@@ -1,0 +1,1947 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <expected>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include <ankerl/unordered_dense.h>
+
+#include "sc/hash/hash.hpp"
+#include "sc/io/atomic_file.hpp"
+#include "sc/io/codec.hpp"
+#include "sc/threading/background.hpp"
+#include "sc/threading/threading.hpp"
+
+#include "relation.hpp"
+#include "world.hpp"
+
+// Saved worlds. Nothing in a world ever moves, so an entity handle inside a
+// component stays right as long as the indices and generations come along, and
+// nothing has to be rewritten.
+//
+//   SaveSchema schema;
+//   schema.bytes<Position>("game/position", 1);
+//   schema.skip<Particle>();
+//   schema.skipEntitiesWith<Temporary>();
+//
+//   WorldSaver saver{schema, sc::io::defaultCodec()};
+//   saver.snapshot(world);                       // at a schedule point: all that blocks
+//   auto task = saver.write("slot1.sav");        // on the background lane, the game goes on
+//
+//   saver.saveNow(world, "slot1.sav");           // at the end of the game: all threads, no copy
+//
+//   files.read("slot1.sav", [&](sc::io::FileResult file) {   // through sc::io::FileReader
+//     World loaded;
+//     auto done = loadWorld(loaded, schema, file->bytes());
+//   });
+//
+// Components that are not just bytes take a writer and a reader, see
+// SaveSchema::custom; saveRelation does that for relate.
+//
+// A save is little-endian, and the checksums are rapidhash: another version of
+// it needs another FORMAT_VERSION.
+static_assert(std::endian::native == std::endian::little, "sc::ecs: a save holds components as they are in memory");
+
+namespace sc::ecs::internal {
+
+  template<typename T>
+  class TypedColumn;
+
+} // namespace sc::ecs::internal
+
+namespace sc::ecs {
+
+  class WorldSaver;
+
+  // Why loadWorld gave up. The world is to be thrown away then: it may be
+  // filled in part.
+  enum class LoadError : uint8_t {
+    // Does not start like a save.
+    NotASave,
+    // A save of another format, or of a build with other limits of the indices.
+    WrongFormat,
+    // Damaged: cut off, a checksum that does not fit, or numbers that do not
+    // go together.
+    Damaged,
+    // A block of a codec that loadWorld was not given.
+    UnknownCodec,
+    // A component the schema does not name; SaveSchema::dropOnLoad says that
+    // it is to be left out.
+    UnknownComponent,
+    // A component of another version or size than the schema has.
+    ComponentMismatch,
+    OutOfMemory,
+  };
+
+  // What the write function of SaveSchema::custom writes a component to.
+  class SaveWriter {
+  public:
+    template<typename T>
+    void put(const T &value) {
+      static_assert(std::is_trivially_copyable_v<T>, "sc::ecs: put writes bytes; write the members of anything else");
+      putBytes({reinterpret_cast<const std::byte *>(&value), sizeof(T)});
+    }
+
+    void putBytes(std::span<const std::byte> bytes) { m_out.insert(m_out.end(), bytes.begin(), bytes.end()); }
+
+    // With its size, for SaveReader::getString.
+    void putString(std::string_view text) {
+      put<uint64_t>(text.size());
+      putBytes(std::as_bytes(std::span{text}));
+    }
+
+    // Entities of which those that the save leaves out are taken out on the
+    // way, which is only known after the write function ran. A single handle
+    // needs none of this: it is just invalid after loading.
+    void putEntities(std::span<const Entity> entities) {
+      m_lists.push_back(m_out.size());
+      put<uint64_t>(entities.size());
+      putBytes(std::as_bytes(entities));
+    }
+
+  private:
+    friend class WorldSaver;
+    template<typename T>
+    friend class internal::TypedColumn;
+
+    SaveWriter(std::vector<std::byte> &out, std::vector<uint64_t> &lists) : m_out(out), m_lists(lists) {}
+
+    std::vector<std::byte> &m_out;
+    std::vector<uint64_t> &m_lists;
+  };
+
+  // What the read function of SaveSchema::custom reads a component from, which
+  // is input from outside. Past the end it says failed and gives empty values:
+  // loadWorld then gives up with LoadError::Damaged, so a read function need
+  // not check after every step, but must not trust a size it read without
+  // asking for that many bytes first, as getBytes, getString and getEntities do.
+  class SaveReader {
+  public:
+    template<typename T>
+    [[nodiscard]] T get() noexcept {
+      static_assert(std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T>);
+      T value{};
+      if (m_left.size() < sizeof(T)) {
+        fail();
+        return value;
+      }
+      std::memcpy(&value, m_left.data(), sizeof(T));
+      m_left = m_left.subspan(sizeof(T));
+      return value;
+    }
+
+    [[nodiscard]] std::span<const std::byte> getBytes(uint64_t size) noexcept {
+      if (size > m_left.size()) {
+        fail();
+        return {};
+      }
+      const std::span<const std::byte> bytes = m_left.first(static_cast<size_t>(size));
+      m_left = m_left.subspan(static_cast<size_t>(size));
+      return bytes;
+    }
+
+    [[nodiscard]] std::string getString() {
+      const std::span<const std::byte> bytes = getBytes(get<uint64_t>());
+      return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+    }
+
+    [[nodiscard]] std::vector<Entity> getEntities() {
+      const auto count = get<uint64_t>();
+      if (count > m_left.size() / sizeof(Entity)) {
+        fail();
+        return {};
+      }
+      std::vector<Entity> entities(static_cast<size_t>(count));
+      const std::span<const std::byte> bytes = getBytes(count * sizeof(Entity));
+      if (!bytes.empty()) {
+        std::memcpy(entities.data(), bytes.data(), bytes.size());
+      }
+      return entities;
+    }
+
+    // The version the component was saved with, for reading older layouts.
+    [[nodiscard]] uint32_t version() const noexcept { return m_version; }
+    [[nodiscard]] bool failed() const noexcept { return m_failed; }
+
+  private:
+    template<typename T>
+    friend class internal::TypedColumn;
+
+    [[nodiscard]] bool leftOver() const noexcept { return !m_left.empty(); }
+
+    SaveReader(std::span<const std::byte> bytes, uint32_t version) noexcept : m_left(bytes), m_version(version) {}
+
+    void fail() noexcept {
+      m_failed = true;
+      m_left = {};
+    }
+
+    std::span<const std::byte> m_left;
+    uint32_t m_version;
+    bool m_failed = false;
+  };
+
+} // namespace sc::ecs
+
+namespace sc::ecs::internal {
+
+  using PageMask = std::array<uint64_t, internal::PAGE_WORDS>;
+
+  inline constexpr uint64_t SAVE_MAGIC = 0x3130564153435343; // "CSCSAV01" in memory
+  inline constexpr uint32_t FORMAT_VERSION = 1;
+  // What a save may hold apart from components at most: no state of an
+  // allocator comes near it, and a larger number is damage.
+  inline constexpr uint64_t MAX_META_BYTES = uint64_t{64} << 30;
+  inline constexpr uint8_t FRAME_FULL = 1;
+  // What a component is in the table of a save.
+  inline constexpr uint32_t KIND_BYTES = 0;
+  inline constexpr uint32_t KIND_CUSTOM = 1;
+  // What a frame of a custom component may unpack to at most: a larger number
+  // is damage.
+  inline constexpr uint64_t MAX_CUSTOM_FRAME_BYTES = uint64_t{1} << 32;
+
+  struct SaveHeader {
+    uint64_t magic;
+    uint32_t format;
+    uint32_t metaCodec;
+    uint32_t indexBits;
+    uint32_t pageBits;
+    uint64_t metaOffset;
+    uint64_t metaPacked;
+    uint64_t metaRaw;
+    uint64_t metaHash;
+    uint64_t fileBytes;
+    // Of everything above.
+    uint64_t headerHash;
+  };
+  static_assert(sizeof(SaveHeader) == 72 && std::has_unique_object_representations_v<SaveHeader>);
+
+  [[nodiscard]] inline uint64_t hashOf(std::span<const std::byte> bytes) noexcept {
+    return sc::hash(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
+  }
+
+  [[nodiscard]] inline uint32_t countMask(const PageMask &mask) noexcept {
+    uint32_t count = 0;
+    for (const uint64_t word: mask) {
+      count += static_cast<uint32_t>(std::popcount(word));
+    }
+    return count;
+  }
+
+  [[nodiscard]] inline bool isFull(const PageMask &mask) noexcept {
+    return std::ranges::all_of(mask, [](uint64_t word) { return word == ~uint64_t{0}; });
+  }
+
+  // Appends numbers to what becomes the meta block of a save.
+  class MetaWriter {
+  public:
+    explicit MetaWriter(std::vector<std::byte> &out) : m_out(out) {}
+
+    template<typename T>
+    void put(T value) {
+      static_assert(std::has_unique_object_representations_v<T>);
+      putBytes({reinterpret_cast<const std::byte *>(&value), sizeof(T)});
+    }
+
+    template<typename T>
+    void putAll(std::span<const T> values) {
+      static_assert(std::has_unique_object_representations_v<T>);
+      putBytes(std::as_bytes(values));
+    }
+
+    void putBytes(std::span<const std::byte> bytes) { m_out.insert(m_out.end(), bytes.begin(), bytes.end()); }
+
+  private:
+    std::vector<std::byte> &m_out;
+  };
+
+  // Takes numbers from the meta block of a save, which is input from outside:
+  // everything comes back false past its end, and a count is checked against
+  // what is left before anything is made for it.
+  class MetaReader {
+  public:
+    explicit MetaReader(std::span<const std::byte> bytes) : m_left(bytes) {}
+
+    template<typename T>
+    [[nodiscard]] bool get(T &value) noexcept {
+      if (m_left.size() < sizeof(T)) {
+        return false;
+      }
+      std::memcpy(&value, m_left.data(), sizeof(T));
+      m_left = m_left.subspan(sizeof(T));
+      return true;
+    }
+
+    template<typename T>
+    [[nodiscard]] bool getAll(std::vector<T> &values, uint64_t count) {
+      if (count > m_left.size() / sizeof(T)) {
+        return false;
+      }
+      values.resize(static_cast<size_t>(count));
+      if (count != 0) {
+        std::memcpy(values.data(), m_left.data(), values.size() * sizeof(T));
+        m_left = m_left.subspan(values.size() * sizeof(T));
+      }
+      return true;
+    }
+
+    [[nodiscard]] bool getString(std::string &text, uint64_t size) {
+      if (size > m_left.size()) {
+        return false;
+      }
+      text.assign(reinterpret_cast<const char *>(m_left.data()), static_cast<size_t>(size));
+      m_left = m_left.subspan(static_cast<size_t>(size));
+      return true;
+    }
+
+    [[nodiscard]] bool done() const noexcept { return m_left.empty(); }
+
+  private:
+    std::span<const std::byte> m_left;
+  };
+
+  struct AlignedDelete {
+    std::align_val_t alignment;
+    void operator()(std::byte *bytes) const noexcept { ::operator delete(bytes, alignment); }
+  };
+  using AlignedBytes = std::unique_ptr<std::byte, AlignedDelete>;
+
+  // A page of a column as it was at the snapshot, its values at their slots.
+  struct PageCopy {
+    uint32_t number = 0;
+    PageMask mask{};
+    // The mask less what the rules of the schema leave out.
+    PageMask saved{};
+    AlignedBytes values{nullptr, AlignedDelete{std::align_val_t{1}}};
+    // The values in the column itself, for what runs while nothing can change
+    // them, instead of a copy.
+    const std::byte *view = nullptr;
+
+    [[nodiscard]] const std::byte *data() const noexcept { return view != nullptr ? view : values.get(); }
+
+    // Of a custom component instead of the values: what its write function
+    // wrote, where each component of the mask ends in that, in the order of the
+    // mask, and where SaveWriter::putEntities put a list.
+    std::vector<std::byte> blob;
+    std::vector<uint64_t> ends;
+    std::vector<uint64_t> lists;
+  };
+
+  // Called with a page of the copy, its first index and the generations of its
+  // slots: sets the bits of what a test function leaves out.
+  using PageTest = std::function<void(const PageCopy &, uint32_t, const uint32_t *, PageMask &)>;
+  // Whether a save leaves an entity out.
+  using IsGone = std::function<bool(Entity)>;
+  // Sets the bits of the components of a page whose handle leads to such one.
+  using GoneTest = std::function<void(const PageCopy &, const IsGone &, PageMask &)>;
+
+  // An older layout of a component saved as bytes.
+  struct Migration {
+    uint32_t from;
+    uint64_t oldBytes;
+    // Makes the component at the place from the bytes of an old one.
+    std::function<void(std::byte *, const std::byte *)> convert;
+  };
+
+  // What the schema knows about a component, without the type.
+  class SavedColumn {
+  public:
+    SavedColumn() = default;
+    SavedColumn(const SavedColumn &) = delete;
+    SavedColumn &operator=(const SavedColumn &) = delete;
+    virtual ~SavedColumn() = default;
+
+    [[nodiscard]] virtual size_t index() const = 0;
+    [[nodiscard]] virtual uint64_t valueBytes() const noexcept = 0;
+    [[nodiscard]] virtual ColumnBase *column(World &world) const = 0;
+    // Brings the copy up to the pages of the numbers, using the buffers it has,
+    // and returns how many bytes of values that took. With since, only what
+    // the ticks of the column or the masks say changed after that tick: the
+    // column must have tracked changes since then.
+    // With view, the pages only point to the column, and nothing is copied.
+    virtual size_t copy(World &world, std::span<const uint32_t> numbers, std::vector<PageCopy> &pages,
+                        const uint32_t *since, bool view) const = 0;
+    // Whether the copy is what the column holds, every component of it.
+    [[nodiscard]] virtual bool matches(World &world, std::span<const uint32_t> numbers,
+                                       const std::vector<PageCopy> &pages) const = 0;
+    [[nodiscard]] virtual bool tracksChanges(World &world) const = 0;
+    virtual void expect(World &world, size_t count) const = 0;
+    [[nodiscard]] virtual void *startLoad(World &world, uint32_t number, const PageMask &mask) const = 0;
+    virtual void finishLoad(World &world, uint32_t number, const PageMask &mask) const = 0;
+    virtual void abandonLoad(World &world, uint32_t number, const PageMask &mask) const = 0;
+    // Makes the components of the mask at their slots with the read function.
+    // False if the read function found it damaged or left bytes over, with
+    // none of them left behind, as when it throws.
+    [[nodiscard]] virtual bool loadCustom(std::byte *values, const PageMask &mask, std::span<const std::byte> raw,
+                                          uint32_t version) const = 0;
+
+    // Empty unless bytes named it.
+    std::string name;
+    uint32_t version = 0;
+    // Written to a save.
+    bool saved = false;
+    // skip: not in a save, and nobody minds entities that have it.
+    bool skipped = false;
+    // Whoever has it is left out with all that the entity has, so that no
+    // entity is left that has it.
+    bool goesWithEntity = false;
+    // A rule looks at the mask of its copy.
+    bool copyMask = false;
+    // A saved component or a test function looks at the values.
+    bool copyValues = false;
+    // Whose entities keep this component out of a save: skipOn.
+    std::vector<const SavedColumn *> skipOn;
+    std::vector<PageTest> tests;
+    std::vector<GoneTest> goneTests;
+    // Goes through SaveSchema::custom.
+    bool custom = false;
+    std::vector<Migration> migrations;
+  };
+
+  // Only here: everything of the type that a save needs.
+  template<typename T>
+  class TypedColumn final : public SavedColumn {
+    using Column = World::ColumnOf<T>;
+
+    static constexpr size_t PAGE_VALUE_BYTES = sizeof(T) * PAGE_SIZE;
+    // At a cache line at least, as the memory of a column.
+    static constexpr std::align_val_t ALIGNMENT{std::max<size_t>(alignof(T), 64)};
+
+  public:
+    [[nodiscard]] size_t index() const override { return componentIndex<T>(); }
+
+    [[nodiscard]] uint64_t valueBytes() const noexcept override { return Column::HAS_VALUE && !custom ? sizeof(T) : 0; }
+
+    [[nodiscard]] ColumnBase *column(World &world) const override { return &world.column<T>(); }
+
+    size_t copy(World &world, std::span<const uint32_t> numbers, std::vector<PageCopy> &pages,
+                [[maybe_unused]] const uint32_t *since, [[maybe_unused]] bool view) const override {
+      const Column &column = world.column<T>();
+      std::vector<PageCopy> last = std::exchange(pages, {});
+      // Those of pages that are gone go on with another page if need be:
+      // fetching the memory again costs more than the copy (100 MB, one
+      // thread: 44 ms into new small pages, 6.4 ms into used ones).
+      std::vector<AlignedBytes> spare;
+      for (PageCopy &page: last) {
+        if (page.values != nullptr && !column.page(page.number)) {
+          spare.push_back(std::move(page.values));
+        }
+      }
+      size_t copied = 0;
+      size_t at = 0;
+      for (const uint32_t number: numbers) {
+        const auto found = column.page(number);
+        if (!found) {
+          continue;
+        }
+        while (at < last.size() && last[at].number < number) {
+          ++at;
+        }
+        const bool known = at < last.size() && last[at].number == number;
+        PageCopy page = known ? std::move(last[at]) : PageCopy{};
+        page.number = number;
+        page.view = nullptr;
+        // The words whose mask is another, and those that have a component.
+        uint64_t differing = 0;
+        uint64_t occupied = 0;
+        for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+          const uint64_t mask = found.mask[word].load(std::memory_order_relaxed);
+          differing |= uint64_t{mask != page.mask[word]} << word;
+          occupied |= uint64_t{mask != 0} << word;
+          page.mask[word] = mask;
+        }
+        if (custom) {
+          copied += writeCustom(found.values, page);
+        }
+        if constexpr (Column::HAS_VALUE && std::is_trivially_copyable_v<T>) {
+          if (copyValues && view) {
+            page.view = reinterpret_cast<const std::byte *>(found.values);
+          } else if (copyValues) {
+            bool whole = since == nullptr;
+            if (page.values == nullptr) {
+              whole = true;
+              if (spare.empty()) {
+                page.values = AlignedBytes{static_cast<std::byte *>(::operator new(PAGE_VALUE_BYTES, ALIGNMENT)),
+                                           AlignedDelete{ALIGNMENT}};
+              } else {
+                page.values = std::move(spare.back());
+                spare.pop_back();
+              }
+            }
+            // What lies in a word without a component was never made.
+            const uint64_t words = whole ? occupied : occupied & (differing | column.changedWords(number, *since));
+            copied += copyWords(found.values, page, words);
+          }
+        }
+        pages.push_back(std::move(page));
+      }
+      return copied;
+    }
+
+    [[nodiscard]] bool matches(World &world, std::span<const uint32_t> numbers,
+                               const std::vector<PageCopy> &pages) const override {
+      const Column &column = world.column<T>();
+      size_t at = 0;
+      for (const uint32_t number: numbers) {
+        const auto found = column.page(number);
+        if (!found) {
+          continue;
+        }
+        if (at == pages.size() || pages[at].number != number) {
+          return false;
+        }
+        const PageCopy &page = pages[at++];
+        for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+          if (found.mask[word].load(std::memory_order_relaxed) != page.mask[word]) {
+            return false;
+          }
+          if constexpr (Column::HAS_VALUE && std::is_trivially_copyable_v<T>) {
+            if (copyValues) {
+              for (uint64_t bits = page.mask[word]; bits != 0; bits &= bits - 1) {
+                const size_t slot = (size_t{word} * 64) + static_cast<size_t>(std::countr_zero(bits));
+                if (std::memcmp(static_cast<const void *>(found.values + slot), page.values.get() + (slot * sizeof(T)),
+                                sizeof(T)) != 0) {
+                  return false;
+                }
+              }
+            }
+          }
+        }
+      }
+      return at == pages.size();
+    }
+
+    [[nodiscard]] bool tracksChanges(World &world) const override { return world.column<T>().tracksChanges(); }
+
+    [[nodiscard]] bool loadCustom(std::byte *values, const PageMask &mask, std::span<const std::byte> raw,
+                                  uint32_t version) const override {
+      auto *const to = reinterpret_cast<T *>(values);
+      SaveReader reader{raw, version};
+      const auto destroyUpTo = [&](uint32_t endSlot) noexcept {
+        for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+          for (uint64_t bits = mask[word]; bits != 0; bits &= bits - 1) {
+            const uint32_t slot = (word * 64) + static_cast<uint32_t>(std::countr_zero(bits));
+            if (slot >= endSlot) {
+              return;
+            }
+            std::destroy_at(to + slot);
+          }
+        }
+      };
+      uint32_t slot = 0;
+      try {
+        for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+          for (uint64_t bits = mask[word]; bits != 0; bits &= bits - 1) {
+            slot = (word * 64) + static_cast<uint32_t>(std::countr_zero(bits));
+            ::new (static_cast<void *>(to + slot)) T(read(reader));
+            if (reader.failed()) {
+              destroyUpTo(slot + 1);
+              return false;
+            }
+          }
+        }
+      } catch (...) {
+        destroyUpTo(slot);
+        throw;
+      }
+      if (reader.leftOver()) {
+        destroyUpTo(PAGE_SIZE);
+        return false;
+      }
+      return true;
+    }
+
+    std::function<void(const T &, SaveWriter &)> write;
+    std::function<T(SaveReader &)> read;
+
+    void expect(World &world, size_t count) const override { world.column<T>().expect(count); }
+
+    [[nodiscard]] void *startLoad(World &world, uint32_t number, const PageMask &mask) const override {
+      return world.column<T>().startLoad(number, mask);
+    }
+
+    void finishLoad(World &world, uint32_t number, const PageMask &mask) const override {
+      world.column<T>().finishLoad(number, mask);
+    }
+
+    void abandonLoad(World &world, uint32_t number, const PageMask &mask) const override {
+      world.column<T>().abandonLoad(number, mask);
+    }
+
+  private:
+    size_t writeCustom(const T *values, PageCopy &page) const {
+      page.blob.clear();
+      page.ends.clear();
+      page.lists.clear();
+      SaveWriter writer{page.blob, page.lists};
+      for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+        for (uint64_t bits = page.mask[word]; bits != 0; bits &= bits - 1) {
+          write(values[(word * 64) + static_cast<uint32_t>(std::countr_zero(bits))], writer);
+          page.ends.push_back(page.blob.size());
+        }
+      }
+      return page.blob.size();
+    }
+
+    // The words with a bit in words, a row of them at a time. Returns the bytes.
+    static size_t copyWords(const T *from, PageCopy &page, uint64_t words) noexcept {
+      auto *const to = page.values.get();
+      size_t copied = 0;
+      while (words != 0) {
+        const auto first = static_cast<size_t>(std::countr_zero(words));
+        const auto count = static_cast<size_t>(std::countr_one(words >> first));
+        const size_t bytes = count * 64 * sizeof(T);
+        std::memcpy(to + (first * 64 * sizeof(T)), static_cast<const void *>(from + (first * 64)), bytes);
+        copied += bytes;
+        words = first + count < 64 ? words & (~uint64_t{0} << (first + count)) : 0;
+      }
+      return copied;
+    }
+  };
+
+} // namespace sc::ecs::internal
+
+namespace sc::ecs {
+
+  // What a save holds of a world, and how a save is read back. A component with
+  // entities that the schema does not name makes WorldSaver::snapshot throw:
+  // better than a save that quietly lacks it.
+  //
+  // Used by a saver and by loadWorld without changing it. Its test functions
+  // may be called from another thread than the one of the snapshot, see each.
+  class SaveSchema {
+  public:
+    template<typename T>
+    class Rules {
+    public:
+      // Whoever has U keeps its entity, but T of it stays out of a save. U
+      // must be named by the schema itself.
+      template<typename U>
+      Rules &skipOn() {
+        internal::SavedColumn &other = m_schema.template entry<U>();
+        other.copyMask = true;
+        m_entry.skipOn.push_back(&other);
+        return *this;
+      }
+
+      // The same for whatever the function returns true for, called with the
+      // entity and the component as they were at the snapshot, on the thread
+      // of writeTo: it must not use the world, the game goes on meanwhile.
+      template<typename Function>
+      Rules &skipIf(Function function) {
+        static_assert(std::is_invocable_r_v<bool, Function &, Entity, const T &>);
+        if (m_entry.custom) {
+          throw std::logic_error("sc::ecs: skipIf looks at a copy of the bytes, which a custom component has not");
+        }
+        m_entry.tests.push_back(makeTest<T>(std::move(function)));
+        return *this;
+      }
+
+      // T stays out of a save if the entity the function returns is left out
+      // of it: for a component that makes no sense without what it points to.
+      template<typename Function>
+      Rules &skipIfGone(Function function) {
+        static_assert(std::is_invocable_r_v<Entity, Function &, const T &>);
+        if (m_entry.custom) {
+          throw std::logic_error("sc::ecs: skipIfGone looks at a copy of the bytes, which a custom component has not");
+        }
+        m_entry.goneTests.push_back([function = std::move(function)](const internal::PageCopy &page,
+                                                                     const internal::IsGone &gone,
+                                                                     internal::PageMask &out) mutable {
+          const auto *const values = reinterpret_cast<const T *>(page.data());
+          for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+            for (uint64_t bits = page.mask[word]; bits != 0; bits &= bits - 1) {
+              const uint32_t slot = (word * 64) + static_cast<uint32_t>(std::countr_zero(bits));
+              if (gone(function(values[slot]))) {
+                out[word] |= bits & -bits;
+              }
+            }
+          }
+        });
+        return *this;
+      }
+
+      // A save of the given older version holds Old instead, of which the
+      // function makes T when it is loaded: T(const Old &). One for every
+      // version that is still to be read.
+      template<typename Old, typename Function>
+      Rules &migrate(uint32_t from, Function function) {
+        static_assert(std::is_trivially_copyable_v<Old> && std::is_default_constructible_v<Old>,
+                      "sc::ecs: an old layout is read as bytes");
+        static_assert(std::is_invocable_r_v<T, Function &, const Old &>);
+        if (m_entry.custom || from == m_entry.version) {
+          throw std::logic_error(
+              "sc::ecs: a custom component reads its versions itself; the current one needs nothing");
+        }
+        m_entry.migrations.push_back(
+            {.from = from,
+             .oldBytes = sizeof(Old),
+             .convert = [function = std::move(function)](std::byte *to, const std::byte *bytes) mutable {
+               Old old{};
+               std::memcpy(static_cast<void *>(&old), bytes, sizeof(Old));
+               ::new (static_cast<void *>(to)) T(function(std::as_const(old)));
+             }});
+        return *this;
+      }
+
+    private:
+      friend class SaveSchema;
+      Rules(SaveSchema &schema, internal::SavedColumn &entry) : m_schema(schema), m_entry(entry) {}
+
+      SaveSchema &m_schema;
+      internal::SavedColumn &m_entry;
+    };
+
+    // T goes into a save as its bytes. The name stays with it for good, it is
+    // what a later build finds it by; the version says that its layout is
+    // another. Whatever padding T has goes along, and a pointer in it means
+    // nothing to a later run: that is the caller's to see to. Throws
+    // std::logic_error for a component or name the schema has already.
+    template<typename T>
+    Rules<T> bytes(std::string name, uint32_t version) {
+      static_assert(std::is_trivially_copyable_v<T>, "sc::ecs: a component saved as bytes must be trivially copyable");
+      internal::SavedColumn &found = entry<T>();
+      if (found.saved || found.skipped || name.empty() || m_dropped.contains(name) || hasName(name)) {
+        throw std::logic_error("sc::ecs: a component or name twice in a SaveSchema");
+      }
+      found.name = std::move(name);
+      found.version = version;
+      found.saved = true;
+      found.copyMask = true;
+      found.copyValues = internal::Column<T>::HAS_VALUE;
+      return Rules<T>{*this, found};
+    }
+
+    // T goes into a save through the functions: write(const T &, SaveWriter &)
+    // and T read(SaveReader &), which gets bytes from anywhere and may read
+    // older versions through SaveReader::version. write runs in the snapshot,
+    // for all that have T every time, also with SaveCopy::Changed: it holds the
+    // game up for as long as it takes. read may run on several threads at once;
+    // whatever it throws but std::bad_alloc counts as damage. Throws
+    // std::logic_error as bytes.
+    template<typename T, typename Write, typename Read>
+    Rules<T> custom(std::string name, uint32_t version, Write write, Read read) {
+      static_assert(internal::Column<T>::HAS_VALUE, "sc::ecs: a component without members has nothing to write");
+      static_assert(std::is_invocable_v<Write &, const T &, SaveWriter &>);
+      static_assert(std::is_invocable_r_v<T, Read &, SaveReader &>);
+      internal::SavedColumn &found = entry<T>();
+      if (found.saved || found.skipped || name.empty() || m_dropped.contains(name) || hasName(name)) {
+        throw std::logic_error("sc::ecs: a component or name twice in a SaveSchema");
+      }
+      found.name = std::move(name);
+      found.version = version;
+      found.saved = true;
+      found.copyMask = true;
+      found.custom = true;
+      auto &typed = static_cast<internal::TypedColumn<T> &>(found);
+      typed.write = std::move(write);
+      typed.read = std::move(read);
+      return Rules<T>{*this, found};
+    }
+
+    // T never goes into a save, on any entity, and need not be copyable.
+    template<typename T>
+    void skip() {
+      internal::SavedColumn &found = entry<T>();
+      if (found.saved) {
+        throw std::logic_error("sc::ecs: a component both saved and skipped by a SaveSchema");
+      }
+      found.skipped = true;
+    }
+
+    // A component of this name in a save is left out when it is loaded, so
+    // that a type may leave the game without making old saves useless.
+    void dropOnLoad(std::string name) {
+      if (hasName(name)) {
+        throw std::logic_error("sc::ecs: a name both saved and dropped by a SaveSchema");
+      }
+      m_dropped.insert(std::move(name));
+    }
+
+    // Entities with U are not saved at all. After loading they are as if
+    // destroyed, so a handle to them is invalid, but nothing of destroy ran.
+    template<typename U>
+    void skipEntitiesWith() {
+      internal::SavedColumn &found = entry<U>();
+      found.copyMask = true;
+      found.goesWithEntity = true;
+      m_entitiesWith.push_back(&found);
+    }
+
+    // The same for the entities with U the function returns true for, with
+    // the entity and U as they were at the snapshot, on the thread of writeTo:
+    // it must not use the world. U must be named by the schema if entities
+    // with it remain.
+    template<typename U, typename Function>
+    void skipEntitiesIf(Function function) {
+      static_assert(std::is_invocable_r_v<bool, Function &, Entity, const U &>);
+      static_assert(std::is_trivially_copyable_v<U> && internal::Column<U>::HAS_VALUE,
+                    "sc::ecs: a test of skipEntitiesIf looks at a copy of a component with members");
+      internal::SavedColumn &found = entry<U>();
+      found.copyMask = true;
+      found.copyValues = true;
+      m_entityTests.push_back({.column = &found, .test = makeTest<U>(std::move(function))});
+    }
+
+    // The same for every living entity, called in the snapshot: it blocks the
+    // game for all of them, in return for looking at anything it likes.
+    template<typename Function>
+    void skipEntitiesIf(Function function) {
+      static_assert(std::is_invocable_r_v<bool, Function &, Entity>);
+      m_livingTests.emplace_back(
+          [function = std::move(function)](Entity entity) mutable -> bool { return function(entity); });
+    }
+
+  private:
+    friend class WorldSaver;
+    friend std::expected<void, LoadError> loadWorld(World &, const SaveSchema &, std::span<const std::byte>,
+                                                    std::span<const io::Codec *const>, size_t);
+
+    struct EntityTest {
+      internal::SavedColumn *column;
+      internal::PageTest test;
+    };
+
+    template<typename T>
+    internal::SavedColumn &entry() {
+      const size_t index = internal::componentIndex<T>();
+      for (const std::unique_ptr<internal::SavedColumn> &each: m_entries) {
+        if (each->index() == index) {
+          return *each;
+        }
+      }
+      m_entries.push_back(std::make_unique<internal::TypedColumn<T>>());
+      return *m_entries.back();
+    }
+
+    template<typename T, typename Function>
+    static internal::PageTest makeTest(Function function) {
+      return [function = std::move(function)](const internal::PageCopy &page, uint32_t first,
+                                              const uint32_t *generations, internal::PageMask &out) mutable {
+        const auto *const values = reinterpret_cast<const T *>(page.data());
+        for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+          for (uint64_t bits = page.mask[word]; bits != 0; bits &= bits - 1) {
+            const uint32_t slot = (word * 64) + static_cast<uint32_t>(std::countr_zero(bits));
+            if (function(makeEntity(first + slot, generations[slot]), values[slot])) {
+              out[word] |= bits & -bits;
+            }
+          }
+        }
+      };
+    }
+
+    [[nodiscard]] bool hasName(std::string_view name) const {
+      return std::ranges::any_of(m_entries, [&](const auto &each) { return each->name == name; });
+    }
+
+    [[nodiscard]] const internal::SavedColumn *findName(std::string_view name) const {
+      for (const std::unique_ptr<internal::SavedColumn> &each: m_entries) {
+        if (each->saved && each->name == name) {
+          return each.get();
+        }
+      }
+      return nullptr;
+    }
+
+    std::vector<std::unique_ptr<internal::SavedColumn>> m_entries;
+    std::vector<internal::SavedColumn *> m_entitiesWith;
+    std::vector<EntityTest> m_entityTests;
+    std::vector<std::function<bool(Entity)>> m_livingTests;
+    ankerl::unordered_dense::set<std::string> m_dropped;
+  };
+
+  // How much of a world a snapshot copies.
+  enum class SaveCopy : uint8_t {
+    // All of it.
+    Full,
+    // Of a column that tracks changes (World::trackChanges, since before the
+    // last snapshot) only the words that changed since the last snapshot: a
+    // word of 64 entities with a new tick, or whose components came or went.
+    // The rest is all of it, as is the first snapshot of a world and one more
+    // than 2^30 ticks after the last, past which ticks can no longer be told
+    // apart safely. The same save comes out as with Full.
+    //
+    // A write counts when the reference is taken, see World::trackChanges, so
+    // one through a reference kept from before a snapshot is not seen, and the
+    // save would be wrong without a word. A debug build compares all of the
+    // copy with the world for that, and throws std::logic_error. A loop that
+    // takes a component to write marks all it goes through, written or not.
+    Changed,
+  };
+
+  // Saves a world in two steps: snapshot copies what is needed at a schedule
+  // point, where nothing else runs, and is all that holds the game up; writeTo
+  // packs that copy and may run on the background lane while the game goes on.
+  //
+  // The copy stays between saves, as big as the components it holds, so that
+  // no memory has to be fetched for the next one; release gives it back.
+  // One thread at a time: no snapshot while writeTo runs.
+  class WorldSaver {
+  public:
+    // Keeps references to both.
+    WorldSaver(const SaveSchema &schema, const io::Codec &codec) : m_schema(schema), m_codec(codec) {}
+
+    // A write under way has to be done first: it reads the copy.
+    ~WorldSaver() { waitUntilWritten(); }
+
+    WorldSaver(const WorldSaver &) = delete;
+    WorldSaver &operator=(const WorldSaver &) = delete;
+
+    // False, with nothing done, while write is still on its way: the last
+    // snapshot is not in its file yet, so the game goes on and tries later.
+    //
+    // Throws std::logic_error for a component with entities that the schema
+    // does not name, and whatever a test function of skipEntitiesIf throws;
+    // the next snapshot then copies all of it. A saver knows a world by its
+    // address: release before going on with another one at the same place.
+    bool snapshot(World &world, SaveCopy how = SaveCopy::Full) {
+      if (writing()) {
+        return false;
+      }
+      takeCopies(world, how, false);
+#ifndef NDEBUG
+      if (how == SaveCopy::Changed && !copyMatches(world)) {
+        throw std::logic_error("sc::ecs: a write the ticks do not show, through a reference kept since a snapshot?");
+      }
+#endif
+      m_copied = true;
+      m_ready = true;
+      return true;
+    }
+
+    // Puts the save of the last snapshot into a file on the background lane:
+    // packs it, writes it and makes it the file at the path in one step, see
+    // io::AtomicFile. The game goes on; snapshot says false until it is done.
+    // Must not be called while one is on its way, and the saver must not go
+    // before it is done, which its destructor waits for: with no lane running,
+    // for good. The result is the size of the file or why there is none: a disk
+    // without room is one of those, the old file stays. An exception of a test
+    // function comes out of get.
+    [[nodiscard]] threading::BackgroundTask<std::expected<size_t, std::error_code>> write(std::filesystem::path path) {
+      if (m_writing.exchange(true, std::memory_order_acq_rel)) {
+        throw std::logic_error("sc::ecs: a save is written already");
+      }
+      // In the task, so that it also ends a task that is dropped before it ran.
+      struct Done {
+        WorldSaver *saver;
+        explicit Done(WorldSaver *to) noexcept : saver(to) {}
+        Done(Done &&other) noexcept : saver(std::exchange(other.saver, nullptr)) {}
+        Done(const Done &) = delete;
+        Done &operator=(const Done &) = delete;
+        Done &operator=(Done &&) = delete;
+        ~Done() { finish(); }
+
+        void finish() noexcept {
+          if (saver != nullptr) {
+            saver->m_writing.store(false, std::memory_order_release);
+            saver->m_writing.notify_all();
+            saver = nullptr;
+          }
+        }
+      };
+      return threading::spawn([this, path = std::move(path), done = Done{this}]() mutable {
+        auto result = writeFile(path);
+        // Before anybody gets the result, who may want to go on right away.
+        done.finish();
+        return result;
+      });
+    }
+
+    // Whether write is on its way.
+    [[nodiscard]] bool writing() const noexcept { return m_writing.load(std::memory_order_acquire); }
+
+    void waitUntilWritten() const noexcept { m_writing.wait(true, std::memory_order_acquire); }
+
+    // write on this thread: the save of the last snapshot into a file.
+    [[nodiscard]] std::expected<size_t, std::error_code> writeFile(const std::filesystem::path &path) {
+      auto file = io::AtomicFile::create(path, maxImageBytes());
+      if (!file) {
+        return std::unexpected(file.error());
+      }
+      const size_t size = writeTo(file->bytes());
+      if (auto done = file->commit(size); !done) {
+        return std::unexpected(done.error());
+      }
+      return size;
+    }
+
+    // Saves the world as it is, at once, for the end of the game or a save the
+    // player waits for: holds everything up until the file is on the disk, and
+    // packs on the calling thread and at most helpers threads of the pool in
+    // return, which took 89 instead of 692 ms for 400 MB of transforms. Reads
+    // the columns themselves, without a copy: nothing may run next to it, and
+    // Commands not applied yet are not in the save. Waits for a write on its
+    // way first. The next snapshot copies all of it, and writeTo needs one.
+    //
+    // The frames lie in the file in the order they were done, so the file is
+    // not the same to the byte as that of writeFile; what is loaded from it is.
+    // Throws as snapshot.
+    [[nodiscard]] std::expected<size_t, std::error_code> saveNow(World &world, const std::filesystem::path &path,
+                                                                 size_t helpers = SIZE_MAX) {
+      waitUntilWritten();
+      takeCopies(world, SaveCopy::Full, true);
+      m_ready = true;
+      // Whichever way this ends, the pages point into the columns.
+      struct Forget {
+        WorldSaver &saver;
+        explicit Forget(WorldSaver &to) noexcept : saver(to) {}
+        Forget(const Forget &) = delete;
+        Forget &operator=(const Forget &) = delete;
+        ~Forget() {
+          saver.m_ready = false;
+          saver.m_prepared = false;
+        }
+      } forget{*this};
+      auto file = io::AtomicFile::create(path, maxImageBytes());
+      if (!file) {
+        return std::unexpected(file.error());
+      }
+      const std::span<std::byte> out = file->bytes();
+      std::vector<FrameJob> jobs = makeJobs();
+      std::atomic<size_t> tail{sizeof(internal::SaveHeader)};
+      std::atomic<bool> stop{false};
+      std::mutex failureMutex;
+      std::exception_ptr failure;
+      threading::parallelFor(jobs.size(), 1, helpers, [&](size_t first, size_t last) {
+        std::vector<std::byte> gathered;
+        std::vector<std::byte> packed;
+        for (size_t i = first; i < last && !stop.load(std::memory_order_relaxed); ++i) {
+          try {
+            FrameJob &job = jobs[i];
+            const size_t raw = gatherJob(job, gathered);
+            packed.resize(raw != 0 ? std::max(raw, m_codec.maxPacked(raw)) : 0);
+            packJob(job, raw, gathered, packed);
+            const size_t at = tail.fetch_add(job.packed, std::memory_order_relaxed);
+            std::memcpy(out.data() + at, packed.data(), job.packed);
+            job.offset = at;
+          } catch (...) {
+            const std::scoped_lock lock{failureMutex};
+            failure = std::current_exception();
+            stop.store(true, std::memory_order_relaxed);
+          }
+        }
+      });
+      if (failure) {
+        std::rethrow_exception(failure);
+      }
+      const size_t size = finish(out, tail.load(std::memory_order_relaxed), jobs);
+      if (auto done = file->commit(size); !done) {
+        return std::unexpected(done.error());
+      }
+      return size;
+    }
+
+    // Gives the copy back. Needs a snapshot before the next writeTo, which then
+    // copies all of it.
+    void release() noexcept {
+      m_copies.clear();
+      m_ready = false;
+      m_prepared = false;
+      m_copied = false;
+    }
+
+    // How many bytes of components the last snapshot copied.
+    [[nodiscard]] size_t copiedBytes() const noexcept { return m_copiedBytes; }
+
+    // Whether the copy is what the world holds right now. Goes through all of
+    // it: for finding a write the ticks do not show, see SaveCopy::Changed.
+    [[nodiscard]] bool copyMatches(World &world) const {
+      for (size_t i = 0; i < m_copies.size(); ++i) {
+        if (m_schema.m_entries[i]->copyMask && !m_schema.m_entries[i]->matches(world, m_numbers, m_copies[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    // How much room writeTo needs at most for the last snapshot. Runs the test
+    // functions, the first time after a snapshot, and throws what they throw.
+    [[nodiscard]] size_t maxImageBytes() {
+      prepare();
+      size_t total = sizeof(internal::SaveHeader);
+      for (size_t i = 0; i < m_copies.size(); ++i) {
+        const internal::SavedColumn &entry = *m_schema.m_entries[i];
+        if (!entry.saved) {
+          continue;
+        }
+        for (const internal::PageCopy &page: m_copies[i]) {
+          const size_t raw = rawBytes(entry, page);
+          total += raw != 0 ? std::max(raw, m_codec.maxPacked(raw)) : 0;
+        }
+      }
+      const size_t meta = metaBytesAtMost();
+      return total + std::max(meta, m_codec.maxPacked(meta));
+    }
+
+    // Writes the save of the last snapshot, and returns its size. Packs right
+    // into out, which has maxImageBytes: it may be a mapping of the file, with
+    // no other buffer on the way. Touches neither the world nor anything the
+    // game uses.
+    [[nodiscard]] size_t writeTo(std::span<std::byte> out) {
+      prepare();
+      std::vector<FrameJob> jobs = makeJobs();
+      size_t at = sizeof(internal::SaveHeader);
+      std::vector<std::byte> gathered;
+      for (FrameJob &job: jobs) {
+        const size_t raw = gatherJob(job, gathered);
+        packJob(job, raw, gathered, out.subspan(at));
+        job.offset = at;
+        at += job.packed;
+      }
+      return finish(out, at, jobs);
+    }
+
+  private:
+    // A frame of the save: what goes into it, and where it went.
+    struct FrameJob {
+      size_t entry;
+      const internal::PageCopy *page;
+      bool full;
+      uint32_t codec = io::NONE_CODEC_ID;
+      uint64_t offset = 0;
+      uint64_t packed = 0;
+      uint64_t raw = 0;
+      uint64_t hash = 0;
+    };
+
+    // Everything of the world that a save needs, as a copy or, with view, as
+    // pointers into the columns. Goes through to where the rules can run.
+    void takeCopies(World &world, SaveCopy how, bool view) {
+      checkNamed(world);
+      world.saveEntities(m_state);
+      m_ready = false;
+      m_prepared = false;
+      const bool goesOn =
+          how == SaveCopy::Changed && m_copied && m_world == &world && world.tick() - m_since < MAX_TICKS_APART;
+      m_copied = false;
+      prepareNumbers();
+      m_copies.resize(m_schema.m_entries.size());
+      m_tracked.resize(m_copies.size(), false);
+      m_copiedBytes = 0;
+      for (size_t i = 0; i < m_copies.size(); ++i) {
+        const internal::SavedColumn &entry = *m_schema.m_entries[i];
+        if (entry.copyMask) {
+          m_copiedBytes += entry.copy(world, m_numbers, m_copies[i], goesOn && m_tracked[i] ? &m_since : nullptr, view);
+        } else {
+          m_copies[i].clear();
+        }
+        m_tracked[i] = entry.tracksChanges(world);
+      }
+      // What is written from here on has a later tick.
+      m_since = world.advanceTick() - 1;
+      m_world = &world;
+      m_dropped.assign(m_numbers.size(), internal::PageMask{});
+      runLivingTests();
+    }
+
+    // The frames of the last snapshot, by component and page, which is the
+    // order loadWorld expects them to be named in.
+    [[nodiscard]] std::vector<FrameJob> makeJobs() const {
+      std::vector<FrameJob> jobs;
+      for (size_t i = 0; i < m_copies.size(); ++i) {
+        if (!m_schema.m_entries[i]->saved) {
+          continue;
+        }
+        for (const internal::PageCopy &page: m_copies[i]) {
+          if (internal::countMask(page.saved) != 0) {
+            jobs.push_back({.entry = i, .page = &page, .full = internal::isFull(page.saved)});
+          }
+        }
+      }
+      return jobs;
+    }
+
+    // Puts what goes into the frame into gathered, unless it lies in one piece
+    // anyway, and returns its size.
+    [[nodiscard]] size_t gatherJob(const FrameJob &job, std::vector<std::byte> &gathered) const {
+      const internal::SavedColumn &entry = *m_schema.m_entries[job.entry];
+      if (entry.custom) {
+        gatherCustom(*job.page, gathered);
+        return gathered.size();
+      }
+      const size_t raw = rawBytes(entry, *job.page);
+      if (raw != 0 && !job.full) {
+        gathered.resize(raw);
+        gather(*job.page, static_cast<size_t>(entry.valueBytes()), gathered.data());
+      }
+      return raw;
+    }
+
+    void packJob(FrameJob &job, size_t raw, std::span<const std::byte> gathered, std::span<std::byte> out) const {
+      job.raw = raw;
+      if (raw != 0) {
+        const bool inOnePiece = job.full && !m_schema.m_entries[job.entry]->custom;
+        const std::span<const std::byte> source =
+            inOnePiece ? std::span<const std::byte>{job.page->data(), raw} : gathered.first(raw);
+        job.packed = m_codec.pack(source, out);
+        job.codec = m_codec.id();
+        if (job.packed >= raw) {
+          std::memcpy(out.data(), source.data(), raw);
+          job.packed = raw;
+          job.codec = io::NONE_CODEC_ID;
+        }
+      }
+      job.hash = internal::hashOf(out.first(static_cast<size_t>(job.packed)));
+    }
+
+    // Behind the frames, which end at the place: what to find them by, and the
+    // header in front of them. Returns the size of the save.
+    size_t finish(std::span<std::byte> out, size_t at, std::span<const FrameJob> jobs) {
+      std::vector<std::byte> meta;
+      meta.reserve(metaBytesAtMost());
+      internal::MetaWriter writer{meta};
+      writeAllocator(writer);
+      writeTable(writer);
+      writer.put<uint64_t>(jobs.size());
+      for (const FrameJob &job: jobs) {
+        writer.put<uint32_t>(m_fileIndex[job.entry]);
+        writer.put<uint32_t>(job.page->number);
+        writer.put<uint32_t>(job.codec);
+        writer.put<uint32_t>(job.full ? internal::FRAME_FULL : 0);
+        writer.put<uint64_t>(job.offset);
+        writer.put<uint64_t>(job.packed);
+        writer.put<uint64_t>(job.raw);
+        writer.put<uint64_t>(job.hash);
+        if (!job.full) {
+          writer.putAll<uint64_t>(job.page->saved);
+        }
+      }
+
+      const size_t metaOffset = at;
+      size_t metaPacked = m_codec.pack(meta, out.subspan(at));
+      uint32_t metaCodec = m_codec.id();
+      if (metaPacked >= meta.size()) {
+        std::memcpy(out.data() + at, meta.data(), meta.size());
+        metaPacked = meta.size();
+        metaCodec = io::NONE_CODEC_ID;
+      }
+      at += metaPacked;
+
+      internal::SaveHeader header{
+          .magic = internal::SAVE_MAGIC,
+          .format = internal::FORMAT_VERSION,
+          .metaCodec = metaCodec,
+          .indexBits = INDEX_BITS,
+          .pageBits = PAGE_BITS,
+          .metaOffset = metaOffset,
+          .metaPacked = metaPacked,
+          .metaRaw = meta.size(),
+          .metaHash = internal::hashOf(out.subspan(metaOffset, metaPacked)),
+          .fileBytes = at,
+          .headerHash = 0,
+      };
+      header.headerHash =
+          internal::hashOf(std::as_bytes(std::span{&header, 1}).first(sizeof(internal::SaveHeader) - sizeof(uint64_t)));
+      std::memcpy(out.data(), &header, sizeof(header));
+      return at;
+    }
+
+    struct PagePlace {
+      uint32_t number;
+      uint32_t place;
+    };
+
+    // Of a custom component at most: its lists may lose entities on the way.
+    [[nodiscard]] static size_t rawBytes(const internal::SavedColumn &entry, const internal::PageCopy &page) noexcept {
+      if (entry.custom) {
+        return page.blob.size();
+      }
+      return size_t{internal::countMask(page.saved)} * entry.valueBytes();
+    }
+
+    // Nobody else knows whether a column of the world has components the
+    // schema does not name; entities left out with theirs need no name.
+    void checkNamed(World &world) const {
+      std::vector<const internal::ColumnBase *> named;
+      named.reserve(m_schema.m_entries.size());
+      for (const std::unique_ptr<internal::SavedColumn> &entry: m_schema.m_entries) {
+        if (entry->saved || entry->skipped || entry->goesWithEntity) {
+          named.push_back(entry->column(world));
+        }
+      }
+      for (const internal::ColumnBase *const column: world.columns()) {
+        if (std::ranges::find(named, column) == named.end() && column->hasComponents()) {
+          throw std::logic_error("sc::ecs: a component with entities that the SaveSchema does not name");
+        }
+      }
+    }
+
+    void prepareNumbers() {
+      const size_t pages = m_state.pages.size();
+      m_places.resize(pages);
+      m_numbers.resize(pages);
+      for (uint32_t place = 0; place < pages; ++place) {
+        m_places[place] = {.number = m_state.pages[place], .place = place};
+      }
+      std::ranges::sort(m_places, {}, &PagePlace::number);
+      for (size_t i = 0; i < pages; ++i) {
+        m_numbers[i] = m_places[i].number;
+      }
+    }
+
+    [[nodiscard]] const uint32_t *generationsAt(size_t sorted) const noexcept {
+      return m_state.generations.data() + (size_t{m_places[sorted].place} * PAGE_SIZE);
+    }
+
+    [[nodiscard]] size_t sortedOf(uint32_t number) const noexcept {
+      return static_cast<size_t>(std::ranges::lower_bound(m_numbers, number) - m_numbers.begin());
+    }
+
+    // Goes through the living entities, which are those not among the free.
+    void runLivingTests() {
+      if (m_schema.m_livingTests.empty()) {
+        return;
+      }
+      std::vector<internal::PageMask> living(m_numbers.size());
+      for (internal::PageMask &mask: living) {
+        mask.fill(~uint64_t{0});
+      }
+      for (const AllocatorArea &area: m_state.areas) {
+        for (const uint32_t index: area.free) {
+          const uint32_t slot = index & (PAGE_SIZE - 1);
+          living[sortedOf(index >> PAGE_BITS)][slot / 64] &= ~(uint64_t{1} << (slot % 64));
+        }
+      }
+      for (size_t i = 0; i < living.size(); ++i) {
+        const uint32_t first = m_numbers[i] << PAGE_BITS;
+        const uint32_t *const generations = generationsAt(i);
+        for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+          for (uint64_t bits = living[i][word]; bits != 0; bits &= bits - 1) {
+            const uint32_t slot = (word * 64) + static_cast<uint32_t>(std::countr_zero(bits));
+            const Entity entity = makeEntity(first + slot, generations[slot]);
+            if (std::ranges::any_of(m_schema.m_livingTests, [&](const auto &test) { return test(entity); })) {
+              m_dropped[i][word] |= bits & -bits;
+            }
+          }
+        }
+      }
+    }
+
+    // What the rules leave out: on the copy, so that it may run off the game's
+    // threads. Once per snapshot, as it gives the left out entities up.
+    void prepare() {
+      if (!m_ready) {
+        throw std::logic_error("sc::ecs: a save without a snapshot");
+      }
+      if (m_prepared) {
+        return;
+      }
+      const auto copyOf = [&](const internal::SavedColumn *column) -> const std::vector<internal::PageCopy> & {
+        const auto at =
+            std::ranges::find_if(m_schema.m_entries, [&](const auto &each) { return each.get() == column; });
+        return m_copies[static_cast<size_t>(at - m_schema.m_entries.begin())];
+      };
+      for (const internal::SavedColumn *const with: m_schema.m_entitiesWith) {
+        for (const internal::PageCopy &page: copyOf(with)) {
+          internal::PageMask &dropped = m_dropped[sortedOf(page.number)];
+          for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+            dropped[word] |= page.mask[word];
+          }
+        }
+      }
+      for (const SaveSchema::EntityTest &each: m_schema.m_entityTests) {
+        for (const internal::PageCopy &page: copyOf(each.column)) {
+          const size_t sorted = sortedOf(page.number);
+          each.test(page, page.number << PAGE_BITS, generationsAt(sorted), m_dropped[sorted]);
+        }
+      }
+      const internal::IsGone isGone = [this](Entity entity) { return gone(entity); };
+      for (size_t i = 0; i < m_copies.size(); ++i) {
+        const internal::SavedColumn &entry = *m_schema.m_entries[i];
+        for (internal::PageCopy &page: m_copies[i]) {
+          const size_t sorted = sortedOf(page.number);
+          internal::PageMask left{};
+          for (const internal::PageTest &test: entry.tests) {
+            test(page, page.number << PAGE_BITS, generationsAt(sorted), left);
+          }
+          for (const internal::GoneTest &test: entry.goneTests) {
+            test(page, isGone, left);
+          }
+          for (const internal::SavedColumn *const other: entry.skipOn) {
+            const std::vector<internal::PageCopy> &pages = copyOf(other);
+            const auto found = std::ranges::lower_bound(pages, page.number, {}, &internal::PageCopy::number);
+            if (found != pages.end() && found->number == page.number) {
+              for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+                left[word] |= found->mask[word];
+              }
+            }
+          }
+          for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+            page.saved[word] = page.mask[word] & ~m_dropped[sorted][word] & ~left[word];
+          }
+        }
+      }
+      giveUpDropped();
+      m_prepared = true;
+    }
+
+    // Whether the save leaves the entity out. No more than that: a handle of
+    // an entity that was gone before stays what it is, invalid.
+    [[nodiscard]] bool gone(Entity entity) const noexcept {
+      const uint32_t index = indexOf(entity);
+      const size_t sorted = sortedOf(index >> PAGE_BITS);
+      if (sorted == m_numbers.size() || m_numbers[sorted] != index >> PAGE_BITS) {
+        return false;
+      }
+      const uint32_t slot = index & (PAGE_SIZE - 1);
+      return ((m_dropped[sorted][slot / 64] >> (slot % 64)) & 1u) != 0;
+    }
+
+    // A left out entity is as if destroyed: a new generation, and its index is
+    // free. Only in the state of this save, the world does not hear of it.
+    void giveUpDropped() {
+      for (size_t i = 0; i < m_dropped.size(); ++i) {
+        const uint32_t place = m_places[i].place;
+        const auto owner = uint32_t{m_state.owners[place]};
+        std::vector<uint32_t> *free = nullptr;
+        uint32_t *const generations = m_state.generations.data() + (size_t{place} * PAGE_SIZE);
+        for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+          for (uint64_t bits = m_dropped[i][word]; bits != 0; bits &= bits - 1) {
+            if (free == nullptr) {
+              free = &std::ranges::lower_bound(m_state.areas, owner, {}, &AllocatorArea::number)->free;
+            }
+            const uint32_t slot = (word * 64) + static_cast<uint32_t>(std::countr_zero(bits));
+            ++generations[slot];
+            free->push_back((m_numbers[i] << PAGE_BITS) + slot);
+          }
+        }
+      }
+    }
+
+    // Every number the meta block holds, for the room writeTo asks for.
+    [[nodiscard]] size_t metaBytesAtMost() const {
+      size_t bytes = (2 * sizeof(uint64_t)) + (m_state.pages.size() * sizeof(uint32_t)) +
+                     (m_state.owners.size() * sizeof(uint16_t)) + (m_state.generations.size() * sizeof(uint32_t));
+      for (const AllocatorArea &area: m_state.areas) {
+        bytes += (2 * sizeof(uint32_t)) + sizeof(uint64_t) + (area.free.size() * sizeof(uint32_t));
+      }
+      bytes += sizeof(uint64_t) * 2;
+      for (size_t i = 0; i < m_copies.size(); ++i) {
+        const internal::SavedColumn &entry = *m_schema.m_entries[i];
+        if (entry.saved) {
+          bytes += (sizeof(uint32_t) * 2) + (sizeof(uint64_t) * 2) + entry.name.size();
+          bytes += m_copies[i].size() * (FRAME_BYTES + sizeof(internal::PageMask));
+        }
+      }
+      return bytes;
+    }
+
+    void writeAllocator(internal::MetaWriter &writer) const {
+      writer.put<uint64_t>(m_state.pages.size());
+      writer.put<uint64_t>(m_state.areas.size());
+      writer.putAll<uint32_t>(m_state.pages);
+      writer.putAll<uint16_t>(m_state.owners);
+      writer.putAll<uint32_t>(m_state.generations);
+      for (const AllocatorArea &area: m_state.areas) {
+        writer.put<uint32_t>(area.number);
+        writer.put<uint32_t>(area.cursor);
+        writer.put<uint64_t>(area.free.size());
+        writer.putAll<uint32_t>(area.free);
+      }
+    }
+
+    void writeTable(internal::MetaWriter &writer) {
+      m_fileIndex.assign(m_copies.size(), 0);
+      uint64_t count = 0;
+      for (const auto &entry: m_schema.m_entries) {
+        count += entry->saved ? 1 : 0;
+      }
+      writer.put<uint64_t>(count);
+      uint32_t next = 0;
+      for (size_t i = 0; i < m_copies.size(); ++i) {
+        const internal::SavedColumn &entry = *m_schema.m_entries[i];
+        if (!entry.saved) {
+          continue;
+        }
+        m_fileIndex[i] = next++;
+        writer.put<uint64_t>(entry.name.size());
+        writer.putBytes(std::as_bytes(std::span{entry.name}));
+        writer.put<uint32_t>(entry.version);
+        writer.put<uint32_t>(entry.custom ? internal::KIND_CUSTOM : internal::KIND_BYTES);
+        writer.put<uint64_t>(entry.valueBytes());
+      }
+    }
+
+    // What the write function wrote for the components that are saved, with
+    // what is left out taken out of their lists.
+    void gatherCustom(const internal::PageCopy &page, std::vector<std::byte> &to) const {
+      to.clear();
+      size_t place = 0;
+      size_t list = 0;
+      uint64_t start = 0;
+      for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+        for (uint64_t bits = page.mask[word]; bits != 0; bits &= bits - 1) {
+          const uint64_t end = page.ends[place++];
+          const bool saved = (page.saved[word] & (bits & -bits)) != 0;
+          uint64_t from = start;
+          while (list < page.lists.size() && page.lists[list] < end) {
+            const uint64_t at = page.lists[list++];
+            if (saved) {
+              to.insert(to.end(), page.blob.begin() + static_cast<std::ptrdiff_t>(from),
+                        page.blob.begin() + static_cast<std::ptrdiff_t>(at));
+              from = appendList(page, at, to);
+            }
+          }
+          if (saved) {
+            to.insert(to.end(), page.blob.begin() + static_cast<std::ptrdiff_t>(from),
+                      page.blob.begin() + static_cast<std::ptrdiff_t>(end));
+          }
+          start = end;
+        }
+      }
+    }
+
+    // The list at the place of the blob without what is left out, and where
+    // the blob goes on behind it.
+    uint64_t appendList(const internal::PageCopy &page, uint64_t at, std::vector<std::byte> &to) const {
+      uint64_t count = 0;
+      std::memcpy(&count, page.blob.data() + at, sizeof(count));
+      const size_t countAt = to.size();
+      to.resize(countAt + sizeof(count));
+      uint64_t kept = 0;
+      for (uint64_t i = 0; i < count; ++i) {
+        Entity entity{};
+        const std::byte *const bytes = page.blob.data() + at + sizeof(count) + (i * sizeof(Entity));
+        std::memcpy(&entity, bytes, sizeof(Entity));
+        if (!gone(entity)) {
+          to.insert(to.end(), bytes, bytes + sizeof(Entity));
+          ++kept;
+        }
+      }
+      std::memcpy(to.data() + countAt, &kept, sizeof(kept));
+      return at + sizeof(count) + (count * sizeof(Entity));
+    }
+
+    static void gather(const internal::PageCopy &page, size_t valueBytes, std::byte *to) noexcept {
+      const std::byte *const from = page.data();
+      for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+        for (uint64_t bits = page.saved[word]; bits != 0; bits &= bits - 1) {
+          const size_t slot = (size_t{word} * 64) + static_cast<size_t>(std::countr_zero(bits));
+          std::memcpy(to, from + (slot * valueBytes), valueBytes);
+          to += valueBytes;
+        }
+      }
+    }
+
+    using AllocatorArea = internal::AllocatorState::Area;
+    // Without the mask.
+    static constexpr size_t FRAME_BYTES = (4 * sizeof(uint32_t)) + (4 * sizeof(uint64_t));
+
+    const SaveSchema &m_schema;
+    const io::Codec &m_codec;
+    internal::AllocatorState m_state;
+    // Of every entry of the schema, by page number.
+    std::vector<std::vector<internal::PageCopy>> m_copies;
+    // The pages of m_state by number, and where m_state has each.
+    std::vector<PagePlace> m_places;
+    std::vector<uint32_t> m_numbers;
+    // Of the pages of m_numbers, the entities left out.
+    std::vector<internal::PageMask> m_dropped;
+    // Where every entry of the schema is in the table of a save.
+    std::vector<uint32_t> m_fileIndex;
+    bool m_ready = false;
+    bool m_prepared = false;
+    // changedWords compares up to 2^31 ticks apart: half of that, well before
+    // a write could be taken for an old one.
+    static constexpr uint32_t MAX_TICKS_APART = uint32_t{1} << 30;
+    // Whether m_copies is what m_world held at the tick m_since.
+    bool m_copied = false;
+    const World *m_world = nullptr;
+    uint32_t m_since = 0;
+    // Of every entry of the schema, whether its column tracked changes then.
+    std::vector<bool> m_tracked;
+    size_t m_copiedBytes = 0;
+    std::atomic<bool> m_writing{false};
+  };
+
+  // Fills a world that has no entities and no components from a save, which is
+  // input from outside: whatever is wrong with it comes back as a LoadError,
+  // and what is checked is checked before anything is written for it. What a
+  // save of bytes says inside a component is not checked: a bool that is not
+  // 0 or 1 gets through. No hooks run, loaded components count as changed.
+  //
+  // The components are unpacked on the calling thread and at most helpers
+  // threads of the pool. Throws std::logic_error for a world that was used.
+  [[nodiscard]] inline std::expected<void, LoadError>
+  loadWorld(World &world, const SaveSchema &schema, std::span<const std::byte> image,
+            std::span<const io::Codec *const> codecs = io::builtInCodecs(), size_t helpers = SIZE_MAX) {
+    using internal::PageMask;
+    using Failed = std::unexpected<LoadError>;
+    const auto codecOf = [&](uint32_t id) -> const io::Codec * {
+      const auto found = std::ranges::find_if(codecs, [&](const io::Codec *codec) { return codec->id() == id; });
+      return found != codecs.end() ? *found : nullptr;
+    };
+    if (std::ranges::any_of(world.columns(),
+                            [](const internal::ColumnBase *column) { return column->hasComponents(); })) {
+      throw std::logic_error("sc::ecs: loading into a world that has components");
+    }
+
+    internal::SaveHeader header{};
+    if (image.size() < sizeof(header)) {
+      return Failed{LoadError::NotASave};
+    }
+    std::memcpy(&header, image.data(), sizeof(header));
+    if (header.magic != internal::SAVE_MAGIC) {
+      return Failed{LoadError::NotASave};
+    }
+    if (internal::hashOf(image.first(sizeof(header) - sizeof(uint64_t))) != header.headerHash) {
+      return Failed{LoadError::Damaged};
+    }
+    if (header.format != internal::FORMAT_VERSION || header.indexBits != INDEX_BITS || header.pageBits != PAGE_BITS) {
+      return Failed{LoadError::WrongFormat};
+    }
+    if (header.fileBytes != image.size() || header.metaOffset < sizeof(header) || header.metaOffset > image.size() ||
+        header.metaPacked != image.size() - header.metaOffset || header.metaRaw > internal::MAX_META_BYTES) {
+      return Failed{LoadError::Damaged};
+    }
+    const std::span<const std::byte> metaBlock = image.subspan(static_cast<size_t>(header.metaOffset));
+    if (internal::hashOf(metaBlock) != header.metaHash) {
+      return Failed{LoadError::Damaged};
+    }
+    const io::Codec *const metaCodec = codecOf(header.metaCodec);
+    if (metaCodec == nullptr) {
+      return Failed{LoadError::UnknownCodec};
+    }
+
+    try {
+      // No more memory than the block unpacks to is ever touched.
+      const auto meta = std::make_unique_for_overwrite<std::byte[]>(static_cast<size_t>(header.metaRaw));
+      const std::span<std::byte> metaBytes{meta.get(), static_cast<size_t>(header.metaRaw)};
+      if (!metaCodec->unpack(metaBlock, metaBytes)) {
+        return Failed{LoadError::Damaged};
+      }
+      internal::MetaReader reader{metaBytes};
+
+      internal::AllocatorState state;
+      uint64_t pageCount = 0;
+      uint64_t areaCount = 0;
+      if (!reader.get(pageCount) || !reader.get(areaCount) || pageCount > internal::PAGE_COUNT ||
+          !reader.getAll(state.pages, pageCount) || !reader.getAll(state.owners, pageCount) ||
+          !reader.getAll(state.generations, pageCount * PAGE_SIZE) || areaCount > pageCount) {
+        return Failed{LoadError::Damaged};
+      }
+      state.areas.resize(static_cast<size_t>(areaCount));
+      for (internal::AllocatorState::Area &area: state.areas) {
+        uint64_t free = 0;
+        if (!reader.get(area.number) || !reader.get(area.cursor) || !reader.get(free) ||
+            !reader.getAll(area.free, free)) {
+          return Failed{LoadError::Damaged};
+        }
+      }
+
+      // What every component of the table is in this build; null for one that
+      // is dropped.
+      uint64_t tableSize = 0;
+      if (!reader.get(tableSize)) {
+        return Failed{LoadError::Damaged};
+      }
+      struct TableItem {
+        const internal::SavedColumn *entry;
+        const internal::Migration *migration;
+        uint32_t version;
+      };
+      std::vector<TableItem> table;
+      for (uint64_t i = 0; i < tableSize; ++i) {
+        uint64_t nameSize = 0;
+        std::string name;
+        uint32_t version = 0;
+        uint32_t kind = 0;
+        uint64_t valueBytes = 0;
+        if (!reader.get(nameSize) || !reader.getString(name, nameSize) || !reader.get(version) || !reader.get(kind) ||
+            !reader.get(valueBytes) || kind > internal::KIND_CUSTOM) {
+          return Failed{LoadError::Damaged};
+        }
+        const internal::SavedColumn *const entry = schema.findName(name);
+        if (entry == nullptr && !schema.m_dropped.contains(name)) {
+          return Failed{LoadError::UnknownComponent};
+        }
+        const internal::Migration *migration = nullptr;
+        if (entry != nullptr) {
+          if (entry->custom != (kind == internal::KIND_CUSTOM)) {
+            return Failed{LoadError::ComponentMismatch};
+          }
+          if (entry->custom) {
+            // Its read function knows the older ones.
+            if (version > entry->version) {
+              return Failed{LoadError::ComponentMismatch};
+            }
+          } else if (entry->version != version || entry->valueBytes() != valueBytes) {
+            const auto found = std::ranges::find_if(entry->migrations, [&](const internal::Migration &each) {
+              return each.from == version && each.oldBytes == valueBytes;
+            });
+            if (found == entry->migrations.end()) {
+              return Failed{LoadError::ComponentMismatch};
+            }
+            migration = &*found;
+          }
+        }
+        table.push_back({.entry = entry, .migration = migration, .version = version});
+      }
+
+      if (!world.restoreEntities(state)) {
+        return Failed{LoadError::Damaged};
+      }
+
+      // TODO: loading 5M entities takes about 8 times as long when half of them
+      // were left out (160 instead of 20 ms), though there is less to unpack.
+      // Taking on the allocator is 24 ms of it, with the free indices sorted;
+      // the rest is not found yet. Unpacking and scattering the values is not it
+      // (44 instead of 84 us per half full page against unpacking a whole one).
+      // Looking up the page of every free index below is the first suspect.
+      //
+      // The living entities of every page, which alone may have components.
+      std::vector<std::pair<uint32_t, PageMask>> living(state.pages.size());
+      for (size_t i = 0; i < living.size(); ++i) {
+        living[i].first = state.pages[i];
+        living[i].second.fill(~uint64_t{0});
+      }
+      std::ranges::sort(living, {}, [](const auto &each) { return each.first; });
+      const auto livingOf = [&](uint32_t number) -> PageMask * {
+        const auto found = std::ranges::lower_bound(living, number, {}, [](const auto &each) { return each.first; });
+        return found != living.end() && found->first == number ? &found->second : nullptr;
+      };
+      for (const internal::AllocatorState::Area &area: state.areas) {
+        for (const uint32_t index: area.free) {
+          const uint32_t slot = index & (PAGE_SIZE - 1);
+          (*livingOf(index >> PAGE_BITS))[slot / 64] &= ~(uint64_t{1} << (slot % 64));
+        }
+      }
+
+      struct Frame {
+        const internal::SavedColumn *entry;
+        const internal::Migration *migration;
+        const io::Codec *codec;
+        uint32_t number;
+        uint32_t version;
+        uint64_t offset;
+        uint64_t packed;
+        uint64_t raw;
+        uint64_t hash;
+        PageMask mask;
+      };
+      uint64_t frameCount = 0;
+      if (!reader.get(frameCount)) {
+        return Failed{LoadError::Damaged};
+      }
+      std::vector<Frame> frames;
+      std::vector<size_t> perEntry(table.size(), 0);
+      uint64_t lastKey = 0;
+      for (uint64_t i = 0; i < frameCount; ++i) {
+        uint32_t component = 0;
+        uint32_t number = 0;
+        uint32_t codecId = 0;
+        uint32_t flags = 0;
+        Frame frame{};
+        if (!reader.get(component) || !reader.get(number) || !reader.get(codecId) || !reader.get(flags) ||
+            !reader.get(frame.offset) || !reader.get(frame.packed) || !reader.get(frame.raw) ||
+            !reader.get(frame.hash) || (flags & ~uint32_t{internal::FRAME_FULL}) != 0) {
+          return Failed{LoadError::Damaged};
+        }
+        if ((flags & internal::FRAME_FULL) != 0) {
+          frame.mask.fill(~uint64_t{0});
+        } else {
+          for (uint64_t &word: frame.mask) {
+            if (!reader.get(word)) {
+              return Failed{LoadError::Damaged};
+            }
+          }
+        }
+        // By component and page, each once: a page loaded twice would be
+        // counted twice.
+        const uint64_t key = (uint64_t{component} << 32) | number;
+        const uint32_t count = internal::countMask(frame.mask);
+        if (component >= table.size() || (i != 0 && key <= lastKey) || count == 0) {
+          return Failed{LoadError::Damaged};
+        }
+        lastKey = key;
+        const PageMask *const allowed = livingOf(number);
+        if (allowed == nullptr) {
+          return Failed{LoadError::Damaged};
+        }
+        for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+          if ((frame.mask[word] & ~(*allowed)[word]) != 0) {
+            return Failed{LoadError::Damaged};
+          }
+        }
+        // Within what is there for frames, without an overflow on the way.
+        if (frame.offset < sizeof(header) || frame.offset > header.metaOffset ||
+            frame.packed > header.metaOffset - frame.offset) {
+          return Failed{LoadError::Damaged};
+        }
+        const TableItem &item = table[component];
+        if (item.entry == nullptr) {
+          continue;
+        }
+        const internal::SavedColumn *const entry = item.entry;
+        if (entry->custom) {
+          if (frame.raw > internal::MAX_CUSTOM_FRAME_BYTES) {
+            return Failed{LoadError::Damaged};
+          }
+        } else if (frame.raw !=
+                   uint64_t{count} * (item.migration != nullptr ? item.migration->oldBytes : entry->valueBytes())) {
+          return Failed{LoadError::Damaged};
+        }
+        frame.entry = entry;
+        frame.migration = item.migration;
+        frame.version = item.version;
+        frame.codec = codecOf(codecId);
+        if (frame.codec == nullptr) {
+          return Failed{LoadError::UnknownCodec};
+        }
+        frame.number = number;
+        perEntry[component] += count;
+        frames.push_back(frame);
+      }
+      if (!reader.done()) {
+        return Failed{LoadError::Damaged};
+      }
+
+      // Made here, and moved to huge pages at once if they will be, by what
+      // they hold in the end: not one thread after the other on the way.
+      for (size_t i = 0; i < table.size(); ++i) {
+        if (table[i].entry != nullptr) {
+          static_cast<void>(table[i].entry->column(world));
+          table[i].entry->expect(world, perEntry[i]);
+        }
+      }
+
+      std::atomic<int> failure{-1};
+      const auto fail = [&](LoadError error) {
+        int none = -1;
+        failure.compare_exchange_strong(none, static_cast<int>(error), std::memory_order_relaxed);
+      };
+      threading::parallelFor(frames.size(), 1, helpers, [&](size_t first, size_t last) {
+        std::vector<std::byte> unpacked;
+        for (size_t i = first; i < last; ++i) {
+          if (failure.load(std::memory_order_relaxed) != -1) {
+            return;
+          }
+          const Frame &frame = frames[i];
+          const std::span<const std::byte> block =
+              image.subspan(static_cast<size_t>(frame.offset), static_cast<size_t>(frame.packed));
+          if (internal::hashOf(block) != frame.hash) {
+            fail(LoadError::Damaged);
+            return;
+          }
+          const auto raw = static_cast<size_t>(frame.raw);
+          const auto valueBytes = static_cast<size_t>(frame.entry->valueBytes());
+          const bool full = internal::isFull(frame.mask);
+          if (frame.entry->custom) {
+            // Its own buffer, not touched before it is unpacked to: a size in
+            // a damaged file asks for no memory that way.
+            bool started = false;
+            try {
+              const auto bytes = std::make_unique_for_overwrite<std::byte[]>(raw);
+              const std::span<std::byte> whole{bytes.get(), raw};
+              if (raw != 0 && !frame.codec->unpack(block, whole)) {
+                fail(LoadError::Damaged);
+                return;
+              }
+              auto *const values = static_cast<std::byte *>(frame.entry->startLoad(world, frame.number, frame.mask));
+              started = true;
+              if (!frame.entry->loadCustom(values, frame.mask, whole, frame.version)) {
+                frame.entry->abandonLoad(world, frame.number, frame.mask);
+                fail(LoadError::Damaged);
+                return;
+              }
+              frame.entry->finishLoad(world, frame.number, frame.mask);
+            } catch (const std::bad_alloc &) {
+              if (started) {
+                frame.entry->abandonLoad(world, frame.number, frame.mask);
+              }
+              fail(LoadError::OutOfMemory);
+              return;
+            } catch (...) {
+              if (started) {
+                frame.entry->abandonLoad(world, frame.number, frame.mask);
+              }
+              fail(LoadError::Damaged);
+              return;
+            }
+            continue;
+          }
+          const bool direct = full && frame.migration == nullptr;
+          try {
+            if (!direct && raw != 0) {
+              unpacked.resize(raw);
+              if (!frame.codec->unpack(block, unpacked)) {
+                fail(LoadError::Damaged);
+                return;
+              }
+            }
+            auto *const values = static_cast<std::byte *>(frame.entry->startLoad(world, frame.number, frame.mask));
+            if (direct && raw != 0) {
+              // Right into the column, with no buffer on the way.
+              if (!frame.codec->unpack(block, {values, raw})) {
+                frame.entry->abandonLoad(world, frame.number, frame.mask);
+                fail(LoadError::Damaged);
+                return;
+              }
+            } else if (raw != 0) {
+              const std::byte *from = unpacked.data();
+              for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+                for (uint64_t bits = frame.mask[word]; bits != 0; bits &= bits - 1) {
+                  const size_t slot = (size_t{word} * 64) + static_cast<size_t>(std::countr_zero(bits));
+                  if (frame.migration != nullptr) {
+                    frame.migration->convert(values + (slot * valueBytes), from);
+                    from += static_cast<size_t>(frame.migration->oldBytes);
+                  } else {
+                    std::memcpy(values + (slot * valueBytes), from, valueBytes);
+                    from += valueBytes;
+                  }
+                }
+              }
+            }
+            frame.entry->finishLoad(world, frame.number, frame.mask);
+          } catch (const std::bad_alloc &) {
+            fail(LoadError::OutOfMemory);
+            return;
+          }
+        }
+      });
+      if (const int failed = failure.load(std::memory_order_relaxed); failed != -1) {
+        return Failed{static_cast<LoadError>(failed)};
+      }
+    } catch (const std::bad_alloc &) {
+      return Failed{LoadError::OutOfMemory};
+    }
+    return {};
+  }
+
+  // Names both sides of relate<Kind> in the schema, as name/relation and
+  // name/related. A source whose target is left out of a save keeps its entity
+  // and loses the relation, whatever the cascade says: nothing of destroy runs
+  // for what is left out, and which entities are missing can still be read off
+  // the schema. A source left out is taken out of the list of its target. Call
+  // relate on the loaded world as well, before or after loadWorld.
+  template<typename Kind>
+  void saveRelation(SaveSchema &schema, const std::string &name, uint32_t version) {
+    schema.bytes<Relation<Kind>>(name + "/relation", version).skipIfGone([](const Relation<Kind> &relation) {
+      return relation.target;
+    });
+    schema.custom<Related<Kind>>(
+        name + "/related", version,
+        [](const Related<Kind> &related, SaveWriter &writer) { writer.putEntities(related.sources); },
+        [](SaveReader &reader) { return Related<Kind>{reader.getEntities()}; });
+  }
+
+} // namespace sc::ecs
