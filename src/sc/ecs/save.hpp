@@ -944,33 +944,59 @@ namespace sc::ecs {
     // without room is one of those, the old file stays. An exception of a test
     // function comes out of get.
     [[nodiscard]] threading::BackgroundTask<std::expected<size_t, std::error_code>> write(std::filesystem::path path) {
-      if (m_writing.exchange(true, std::memory_order_acq_rel)) {
-        throw std::logic_error("sc::ecs: a save is written already");
-      }
-      // In the task, so that it also ends a task that is dropped before it ran.
-      struct Done {
-        WorldSaver *saver;
-        explicit Done(WorldSaver *to) noexcept : saver(to) {}
-        Done(Done &&other) noexcept : saver(std::exchange(other.saver, nullptr)) {}
-        Done(const Done &) = delete;
-        Done &operator=(const Done &) = delete;
-        Done &operator=(Done &&) = delete;
-        ~Done() { finish(); }
+      return threading::spawn(writeJob(std::move(path)));
+    }
 
-        void finish() noexcept {
-          if (saver != nullptr) {
-            saver->m_writing.store(false, std::memory_order_release);
-            saver->m_writing.notify_all();
-            saver = nullptr;
-          }
-        }
-      };
-      return threading::spawn([this, path = std::move(path), done = Done{this}]() mutable {
-        auto result = writeFile(path);
+    // What write puts on the lane, to run it some other way, with its result
+    // back at a schedule point:
+    //
+    //   tasks.spawn(saver.writeJob("slot1.sav"), [](auto result, Commands commands) { ... });
+    //
+    // The write counts as on its way from this call on, not only once it runs:
+    // a snapshot on the game's thread could otherwise meet its start on the lane.
+    // Until the job has run or is gone, snapshot says false and whatever waits
+    // for the write waits, also the destructor of the saver. Throws as write.
+    class WriteJob {
+    public:
+      WriteJob(WriteJob &&other) noexcept :
+          m_saver(std::exchange(other.m_saver, nullptr)), m_path(std::move(other.m_path)) {}
+      WriteJob(const WriteJob &) = delete;
+      WriteJob &operator=(const WriteJob &) = delete;
+      WriteJob &operator=(WriteJob &&) = delete;
+      ~WriteJob() { finish(); }
+
+      std::expected<size_t, std::error_code> operator()() {
         // Before anybody gets the result, who may want to go on right away.
-        done.finish();
-        return result;
-      });
+        const Finish finished{*this};
+        return m_saver->writeClaimed(m_path);
+      }
+
+    private:
+      friend class WorldSaver;
+
+      struct Finish {
+        WriteJob &job;
+        explicit Finish(WriteJob &to) noexcept : job(to) {}
+        Finish(const Finish &) = delete;
+        Finish &operator=(const Finish &) = delete;
+        ~Finish() { job.finish(); }
+      };
+
+      WriteJob(WorldSaver &saver, std::filesystem::path path) noexcept : m_saver(&saver), m_path(std::move(path)) {}
+
+      void finish() noexcept {
+        if (m_saver != nullptr) {
+          std::exchange(m_saver, nullptr)->endWriting();
+        }
+      }
+
+      WorldSaver *m_saver;
+      std::filesystem::path m_path;
+    };
+
+    [[nodiscard]] WriteJob writeJob(std::filesystem::path path) {
+      startWriting();
+      return WriteJob{*this, std::move(path)};
     }
 
     // Whether write is on its way.
@@ -978,17 +1004,10 @@ namespace sc::ecs {
 
     void waitUntilWritten() const noexcept { m_writing.wait(true, std::memory_order_acquire); }
 
-    // write on this thread: the save of the last snapshot into a file.
-    [[nodiscard]] std::expected<size_t, std::error_code> writeFile(const std::filesystem::path &path) {
-      auto file = io::AtomicFile::create(path, maxImageBytes());
-      if (!file) {
-        return std::unexpected(file.error());
-      }
-      const size_t size = writeTo(file->bytes());
-      if (auto done = file->commit(size); !done) {
-        return std::unexpected(done.error());
-      }
-      return size;
+    // write on this thread: the save of the last snapshot into a file. Throws
+    // as write.
+    [[nodiscard]] std::expected<size_t, std::error_code> writeFile(std::filesystem::path path) {
+      return writeJob(std::move(path))();
     }
 
     // Saves the world as it is, at once, for the end of the game or a save the
@@ -1128,6 +1147,29 @@ namespace sc::ecs {
       uint64_t raw = 0;
       uint64_t hash = 0;
     };
+
+    void startWriting() {
+      if (m_writing.exchange(true, std::memory_order_acq_rel)) {
+        throw std::logic_error("sc::ecs: a save is written already");
+      }
+    }
+
+    void endWriting() noexcept {
+      m_writing.store(false, std::memory_order_release);
+      m_writing.notify_all();
+    }
+
+    [[nodiscard]] std::expected<size_t, std::error_code> writeClaimed(const std::filesystem::path &path) {
+      auto file = io::AtomicFile::create(path, maxImageBytes());
+      if (!file) {
+        return std::unexpected(file.error());
+      }
+      const size_t size = writeTo(file->bytes());
+      if (auto done = file->commit(size); !done) {
+        return std::unexpected(done.error());
+      }
+      return size;
+    }
 
     [[nodiscard]] bool pagesMatch(World &world) const {
       for (size_t i = 0; i < m_copies.size(); ++i) {

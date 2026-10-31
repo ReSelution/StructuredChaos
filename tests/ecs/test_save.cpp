@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <latch>
@@ -16,6 +17,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -1594,6 +1596,56 @@ TEST_CASE("copyMatches says no without a copy", "[ecs][save]") {
     CHECK(saver.copyMatches(world));
     saver.release();
     CHECK_FALSE(saver.copyMatches(world));
+  }
+}
+
+TEST_CASE("a write job counts as on its way from the call on", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  const SaveDir directory;
+  const std::filesystem::path path = directory.path / "world.sav";
+  World from;
+  const std::vector<Entity> living = fillWorld(from);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+  REQUIRE(saver.snapshot(from));
+
+  SECTION("until it has run") {
+    auto job = saver.writeJob(path);
+    CHECK(saver.writing());
+    CHECK_FALSE(saver.snapshot(from));
+    CHECK_THROWS_AS(static_cast<void>(saver.writeJob(path)), std::logic_error);
+    CHECK_THROWS_AS(static_cast<void>(saver.writeFile(path)), std::logic_error);
+    REQUIRE(job().has_value());
+    CHECK_FALSE(saver.writing());
+    World to;
+    REQUIRE(loadWorld(to, schema, fileBytes(path)).has_value());
+    checkSameWorld(from, to, living);
+  }
+  SECTION("until it is gone") {
+    { auto job = saver.writeJob(path); }
+    CHECK_FALSE(saver.writing());
+    CHECK_FALSE(std::filesystem::exists(path));
+  }
+  SECTION("through Tasks, with the result at a schedule point") {
+    bool spawned = false;
+    std::optional<bool> written;
+    sc::ecs::Scheduler scheduler;
+    scheduler.add([&](sc::ecs::Tasks tasks) {
+      if (!std::exchange(spawned, true)) {
+        static_cast<void>(tasks.spawn(saver.writeJob(path),
+                                      [&](std::expected<size_t, std::error_code> result, sc::ecs::Commands) {
+                                        written = result.has_value();
+                                      }));
+      }
+    });
+    while (!written) {
+      scheduler.run(from);
+    }
+    CHECK(*written);
+    CHECK_FALSE(saver.writing());
+    World to;
+    REQUIRE(loadWorld(to, schema, fileBytes(path)).has_value());
+    checkSameWorld(from, to, living);
   }
 }
 
