@@ -428,8 +428,7 @@ flecs does), part of the gap to flecs.
   parallel systems and `Commands`. The same simulation with flecs and EnTT doubles as a benchmark. Start with a thin
   renderer (instancing: 1M ants are an 8 MB buffer per frame) behind a small interface; the own graphics engine can
   replace it later.
-- [ ] **Saving, what is left (`sc/ecs/save.hpp`):** `.shuffled()` per component (measured: entity handles 15.0 to 23.3
-  times smaller, transforms worse); a stable name per set of components, so that a loaded world goes on with the areas
+- [ ] **Saving, what is left (`sc/ecs/save.hpp`):** a stable name per set of components, so that a loaded world goes on with the areas
   of its sets (see the TODO in `World::restoreEntities`); why loading takes 8 times as long with half of the entities
   left out (see the TODO in `loadWorld`); resources by key.
 - [ ] **A game to try it in:** EnTT games to port: tddod (MIT, tower defense, data oriented), EnTT-Pacman (MIT),
