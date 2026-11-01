@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -111,6 +112,12 @@ namespace sc::ecs {
     // with UnknownComponent and ComponentMismatch always, with Damaged if a
     // read or migrate function found it.
     std::string name;
+    // Of a read function that went wrong: the index of the entity whose component
+    // it was reading (indexOf), and how many bytes of its section it left unread,
+    // 0 if it read too far or threw. NO_INDEX for all else.
+    static constexpr uint32_t NO_INDEX = ~uint32_t{0};
+    uint32_t index = NO_INDEX;
+    uint64_t unread = 0;
   };
 
   // What the write function of SaveSchema::custom writes a component to.
@@ -153,10 +160,14 @@ namespace sc::ecs {
   };
 
   // What the read function of SaveSchema::custom reads a component from, which
-  // is input from outside. Past the end it says failed and gives empty values:
-  // loadWorld then gives up with LoadError::Damaged, so a read function need
-  // not check after every step, but must not trust a size it read without
-  // asking for that many bytes first, as getBytes, getString and getEntities do.
+  // is input from outside: the section of this one component, whose size the save
+  // holds. It has to take all of it. Past its end it says failed and gives empty
+  // values, whatever follows in the file, and bytes it leaves unread are damage
+  // as well: LoadFailure says of which entity. One component among thousands that
+  // writer and reader see differently is found that way, and does not shift all
+  // that follows. A read function need not check after every step, but must not
+  // trust a size it read without asking for that many bytes first, as getBytes,
+  // getString and getEntities do. What it means to pass over, it says with skip.
   class SaveReader {
   public:
     template<typename T>
@@ -201,6 +212,12 @@ namespace sc::ecs {
       return entities;
     }
 
+    // Passes over so many bytes on purpose; past the end as getBytes.
+    void skip(uint64_t size) noexcept { static_cast<void>(getBytes(size)); }
+
+    // How many bytes of the section are still to be read.
+    [[nodiscard]] size_t left() const noexcept { return m_left.size(); }
+
     // The version the component was saved with, for reading older layouts.
     [[nodiscard]] uint32_t version() const noexcept { return m_version; }
     [[nodiscard]] bool failed() const noexcept { return m_failed; }
@@ -210,8 +227,6 @@ namespace sc::ecs {
     friend class internal::TypedColumn;
     template<typename T>
     friend class internal::TypedGlobal;
-
-    [[nodiscard]] bool leftOver() const noexcept { return !m_left.empty(); }
 
     SaveReader(std::span<const std::byte> bytes, uint32_t version) noexcept : m_left(bytes), m_version(version) {}
 
@@ -230,6 +245,13 @@ namespace sc::ecs {
 namespace sc::ecs::internal {
 
   using PageMask = std::array<uint64_t, internal::PAGE_WORDS>;
+
+  // Where the components of a custom frame went wrong: a slot of the page, or
+  // PAGE_SIZE if it was the frame itself, and the bytes left unread.
+  struct ReadFailure {
+    uint32_t slot;
+    uint64_t unread;
+  };
 
   inline constexpr uint64_t SAVE_MAGIC = 0x3130564153435343; // "CSCSAV01" in memory
   inline constexpr uint32_t FORMAT_VERSION = 1;
@@ -423,10 +445,13 @@ namespace sc::ecs::internal {
     virtual void finishLoad(World &world, uint32_t number, const PageMask &mask) const = 0;
     virtual void abandonLoad(World &world, uint32_t number, const PageMask &mask) const = 0;
     // Makes the components of the mask at their slots with the read function.
-    // False if the read function found it damaged or left bytes over, with
-    // none of them left behind, as when it throws.
-    [[nodiscard]] virtual bool loadCustom(std::byte *values, const PageMask &mask, std::span<const std::byte> raw,
-                                          uint32_t version) const = 0;
+    // What went wrong if the read function read too far, left bytes unread or
+    // threw, or the sections do not fit the frame, with none of them left behind;
+    // std::bad_alloc comes out. With savedBytes, a frame of a save of bytes: its
+    // sections have that size, and no size in front of them.
+    [[nodiscard]] virtual std::optional<ReadFailure> loadCustom(std::byte *values, const PageMask &mask,
+                                                                std::span<const std::byte> raw, uint32_t version,
+                                                                std::optional<uint64_t> savedBytes) const = 0;
 
     // Empty unless bytes named it.
     std::string name;
@@ -566,10 +591,10 @@ namespace sc::ecs::internal {
 
     [[nodiscard]] bool tracksChanges(World &world) const override { return world.column<T>().tracksChanges(); }
 
-    [[nodiscard]] bool loadCustom(std::byte *values, const PageMask &mask, std::span<const std::byte> raw,
-                                  uint32_t version) const override {
+    [[nodiscard]] std::optional<ReadFailure> loadCustom(std::byte *values, const PageMask &mask,
+                                                        std::span<const std::byte> raw, uint32_t version,
+                                                        std::optional<uint64_t> savedBytes) const override {
       auto *const to = reinterpret_cast<T *>(values);
-      SaveReader reader{raw, version};
       const auto destroyUpTo = [&](uint32_t endSlot) noexcept {
         for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
           for (uint64_t bits = mask[word]; bits != 0; bits &= bits - 1) {
@@ -581,27 +606,51 @@ namespace sc::ecs::internal {
           }
         }
       };
+      std::span<const std::byte> left = raw;
       uint32_t slot = 0;
       try {
         for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
           for (uint64_t bits = mask[word]; bits != 0; bits &= bits - 1) {
             slot = (word * 64) + static_cast<uint32_t>(std::countr_zero(bits));
+            uint64_t size = 0;
+            if (savedBytes) {
+              size = *savedBytes;
+            } else {
+              uint32_t saved = 0;
+              if (left.size() < sizeof(saved)) {
+                destroyUpTo(slot);
+                return ReadFailure{.slot = slot, .unread = 0};
+              }
+              std::memcpy(&saved, left.data(), sizeof(saved));
+              left = left.subspan(sizeof(saved));
+              size = saved;
+            }
+            if (size > left.size()) {
+              destroyUpTo(slot);
+              return ReadFailure{.slot = slot, .unread = 0};
+            }
+            SaveReader reader{left.first(static_cast<size_t>(size)), version};
+            left = left.subspan(static_cast<size_t>(size));
             ::new (static_cast<void *>(to + slot)) T(read(reader));
-            if (reader.failed()) {
+            if (reader.failed() || reader.left() != 0) {
+              const uint64_t unread = reader.failed() ? 0 : reader.left();
               destroyUpTo(slot + 1);
-              return false;
+              return ReadFailure{.slot = slot, .unread = unread};
             }
           }
         }
-      } catch (...) {
+      } catch (const std::bad_alloc &) {
         destroyUpTo(slot);
         throw;
+      } catch (...) {
+        destroyUpTo(slot);
+        return ReadFailure{.slot = slot, .unread = 0};
       }
-      if (reader.leftOver()) {
+      if (!left.empty()) {
         destroyUpTo(PAGE_SIZE);
-        return false;
+        return ReadFailure{.slot = PAGE_SIZE, .unread = 0};
       }
-      return true;
+      return std::nullopt;
     }
 
     std::function<void(const T &, SaveWriter &)> write;
@@ -664,7 +713,7 @@ namespace sc::ecs::internal {
     // What its write function writes into the blob of the page, the lists as
     // for a component. False if the world has no such value.
     [[nodiscard]] virtual bool save(World &world, PageCopy &copy) const = 0;
-    // False if the read function found it damaged or left bytes over.
+    // False if the read function read past the end of raw or left some unread.
     [[nodiscard]] virtual bool load(World &world, std::span<const std::byte> raw, uint32_t version) const = 0;
 
     std::string name;
@@ -694,7 +743,7 @@ namespace sc::ecs::internal {
     [[nodiscard]] bool load(World &world, std::span<const std::byte> raw, uint32_t saved) const override {
       SaveReader reader{raw, saved};
       T value = read(reader);
-      if (reader.failed() || reader.leftOver()) {
+      if (reader.failed() || reader.left() != 0) {
         return false;
       }
       world.template setGlobal<T>(std::move(value));
@@ -829,11 +878,18 @@ namespace sc::ecs {
 
     // T goes into a save through the functions: write(const T &, SaveWriter &)
     // and T read(SaveReader &), which gets bytes from anywhere and may read
-    // older versions through SaveReader::version. write runs in the snapshot,
+    // older versions through SaveReader::version. The save holds the size of what
+    // write wrote for every component, and read gets just that section and has to
+    // take all of it, see SaveReader. write runs in the snapshot,
     // for all that have T every time, also with SaveCopy::Changed: it holds the
     // game up for as long as it takes. read may run on several threads at once;
     // whatever it throws but std::bad_alloc counts as damage. Throws
     // std::logic_error as bytes.
+    //
+    // Takes over from bytes, for a T that can no longer be saved as such: with a
+    // higher version, read gets as its section the bytes of one component of a
+    // save of an older version, and takes it with get<Old>. Not the other way
+    // round: bytes have no function that could read what write wrote.
     template<typename T, typename Write, typename Read>
     Rules<T> custom(std::string name, uint32_t version, Write write, Read read) {
       static_assert(internal::Column<T>::HAS_VALUE, "sc::ecs: a component without members has nothing to write");
@@ -1508,7 +1564,7 @@ namespace sc::ecs {
     // Of a custom component at most: its lists may lose entities on the way.
     [[nodiscard]] static size_t rawBytes(const internal::SavedColumn &entry, const internal::PageCopy &page) noexcept {
       if (entry.custom) {
-        return page.blob.size();
+        return page.blob.size() + (page.ends.size() * sizeof(uint32_t));
       }
       return size_t{internal::countMask(page.saved)} * entry.valueBytes();
     }
@@ -1797,8 +1853,12 @@ namespace sc::ecs {
       }
     }
 
-    // What the write function wrote for the components that are saved, with
-    // what is left out taken out of their lists.
+    // What the write function wrote for the components that are saved, each with
+    // its size in front, and what is left out taken out of their lists.
+    //
+    // TODO: loadWorld refuses a frame past MAX_CUSTOM_FRAME_BYTES as damage, but
+    // nothing here stops one: a page whose components write more than 4 GiB makes
+    // a save that cannot be loaded, without a word when it is written.
     void gatherCustom(const internal::PageCopy &page, std::vector<std::byte> &to) const {
       to.clear();
       size_t place = 0;
@@ -1808,6 +1868,10 @@ namespace sc::ecs {
         for (uint64_t bits = page.mask[word]; bits != 0; bits &= bits - 1) {
           const uint64_t end = page.ends[place++];
           const bool saved = (page.saved[word] & (bits & -bits)) != 0;
+          const size_t sizeAt = to.size();
+          if (saved) {
+            to.resize(sizeAt + sizeof(uint32_t));
+          }
           uint64_t from = start;
           while (list < page.lists.size() && page.lists[list] < end) {
             const uint64_t at = page.lists[list++];
@@ -1820,6 +1884,12 @@ namespace sc::ecs {
           if (saved) {
             to.insert(to.end(), page.blob.begin() + static_cast<std::ptrdiff_t>(from),
                       page.blob.begin() + static_cast<std::ptrdiff_t>(end));
+            const size_t size = to.size() - sizeAt - sizeof(uint32_t);
+            if (size > UINT32_MAX) {
+              throw std::length_error("sc::ecs: a component that writes 4 GiB or more");
+            }
+            const auto stored = static_cast<uint32_t>(size);
+            std::memcpy(to.data() + sizeAt, &stored, sizeof(stored));
           }
           start = end;
         }
@@ -1986,6 +2056,9 @@ namespace sc::ecs {
         const internal::SavedColumn *entry;
         const internal::Migration *migration;
         uint32_t version;
+        // How the save holds it, and of bytes, how many per component.
+        bool savedAsBytes;
+        uint64_t valueBytes;
       };
       std::vector<TableItem> table;
       for (uint64_t i = 0; i < tableSize; ++i) {
@@ -2004,12 +2077,14 @@ namespace sc::ecs {
         }
         const internal::Migration *migration = nullptr;
         if (entry != nullptr) {
-          if (entry->custom != (kind == internal::KIND_CUSTOM)) {
+          const bool savedAsBytes = kind == internal::KIND_BYTES;
+          if (!entry->custom && !savedAsBytes) {
             return Failed{std::in_place, LoadError::ComponentMismatch, name};
           }
           if (entry->custom) {
-            // Its read function knows the older ones.
-            if (version > entry->version) {
+            // Its read function knows the older ones, and those saved as bytes
+            // are older: of the same version it would take them for its own.
+            if (version > entry->version || (savedAsBytes && version == entry->version)) {
               return Failed{std::in_place, LoadError::ComponentMismatch, name};
             }
           } else if (entry->version != version || entry->valueBytes() != valueBytes) {
@@ -2022,7 +2097,11 @@ namespace sc::ecs {
             migration = &*found;
           }
         }
-        table.push_back({.entry = entry, .migration = migration, .version = version});
+        table.push_back({.entry = entry,
+                         .migration = migration,
+                         .version = version,
+                         .savedAsBytes = kind == internal::KIND_BYTES,
+                         .valueBytes = valueBytes});
       }
 
       if (!world.restoreEntities(state)) {
@@ -2060,6 +2139,7 @@ namespace sc::ecs {
         const io::Codec *codec;
         uint32_t number;
         uint32_t version;
+        std::optional<uint64_t> savedBytes;
         uint64_t offset;
         uint64_t packed;
         uint64_t raw;
@@ -2121,7 +2201,8 @@ namespace sc::ecs {
         }
         const internal::SavedColumn *const entry = item.entry;
         if (entry->custom) {
-          if (frame.raw > internal::MAX_CUSTOM_FRAME_BYTES) {
+          if (frame.raw > internal::MAX_CUSTOM_FRAME_BYTES ||
+              (item.savedAsBytes && frame.raw != uint64_t{count} * item.valueBytes)) {
             return Failed{LoadError::Damaged};
           }
         } else if (frame.raw !=
@@ -2131,6 +2212,9 @@ namespace sc::ecs {
         frame.entry = entry;
         frame.migration = item.migration;
         frame.version = item.version;
+        if (item.savedAsBytes) {
+          frame.savedBytes = item.valueBytes;
+        }
         frame.codec = codecOf(codecId);
         if (frame.codec == nullptr) {
           return Failed{LoadError::UnknownCodec};
@@ -2229,6 +2313,8 @@ namespace sc::ecs {
       std::atomic<int> failure{-1};
       // Written by the one thread that set failure, read after the loop.
       const internal::SavedColumn *failedEntry = nullptr;
+      std::mutex failedReadMutex;
+      std::optional<std::pair<uint32_t, uint64_t>> failedRead;
       const auto fail = [&](LoadError error, const internal::SavedColumn *entry) {
         int none = -1;
         if (failure.compare_exchange_strong(none, static_cast<int>(error), std::memory_order_relaxed)) {
@@ -2264,9 +2350,16 @@ namespace sc::ecs {
               }
               auto *const values = static_cast<std::byte *>(frame.entry->startLoad(world, frame.number, frame.mask));
               started = true;
-              if (!frame.entry->loadCustom(values, frame.mask, whole, frame.version)) {
+              const std::optional<internal::ReadFailure> wrong =
+                  frame.entry->loadCustom(values, frame.mask, whole, frame.version, frame.savedBytes);
+              if (wrong) {
                 frame.entry->abandonLoad(world, frame.number, frame.mask);
                 fail(LoadError::Damaged, frame.entry);
+                // Whoever failed first says where; any of them is a place to look.
+                const std::scoped_lock lock{failedReadMutex};
+                if (!failedRead && wrong->slot != PAGE_SIZE) {
+                  failedRead = {(frame.number << PAGE_BITS) + wrong->slot, wrong->unread};
+                }
                 return;
               }
               frame.entry->finishLoad(world, frame.number, frame.mask);
@@ -2337,7 +2430,12 @@ namespace sc::ecs {
         }
       });
       if (const int failed = failure.load(std::memory_order_relaxed); failed != -1) {
-        return Failed{std::in_place, static_cast<LoadError>(failed), failedEntry != nullptr ? failedEntry->name : ""};
+        LoadFailure result{static_cast<LoadError>(failed), failedEntry != nullptr ? failedEntry->name : ""};
+        if (failedRead) {
+          result.index = failedRead->first;
+          result.unread = failedRead->second;
+        }
+        return Failed{std::move(result)};
       }
     } catch (const std::bad_alloc &) {
       return Failed{LoadError::OutOfMemory};

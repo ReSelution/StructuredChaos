@@ -406,6 +406,27 @@ TEST_CASE("global values go into a save", "[ecs][save]") {
     REQUIRE(loadWorld(again, later, save(to, later)).has_value());
     CHECK(again.global<std::string>() == "25");
   }
+  SECTION("a read function that leaves some of it unread is damage") {
+    SaveSchema shorter;
+    shorter.global<GameClock>(
+        "test/clock", 1, [](const GameClock &, sc::ecs::SaveWriter &) {},
+        [](sc::ecs::SaveReader &) { return GameClock{}; });
+    World to;
+    const auto loaded = loadWorld(to, shorter, image);
+    CHECK(loaded.error() == LoadError::Damaged);
+    CHECK(loaded.error().name == "test/clock");
+  }
+  SECTION("a read function that reads past it is damage") {
+    SaveSchema past;
+    past.global<GameClock>(
+        "test/clock", 1, [](const GameClock &, sc::ecs::SaveWriter &) {},
+        [](sc::ecs::SaveReader &reader) {
+          reader.skip(reader.left() + 1);
+          return GameClock{};
+        });
+    World to;
+    CHECK(loadWorld(to, past, image).error() == LoadError::Damaged);
+  }
   SECTION("a read function that fails is damage") {
     SaveSchema failing;
     failing.global<GameClock>(
@@ -848,10 +869,14 @@ namespace {
     std::vector<std::byte> globals;
     uint64_t setCount = 0;
     std::vector<std::byte> sets;
+    uint32_t kind = sc::ecs::internal::KIND_BYTES;
+    std::byte fill{0};
+    // Of a frame without FRAME_FULL.
+    std::vector<uint64_t> mask;
 
     [[nodiscard]] std::vector<std::byte> image() const {
       Forged forged;
-      forged.frames.resize(sizeof(Health) * PAGE_SIZE);
+      forged.frames.resize(sizeof(Health) * PAGE_SIZE, fill);
       sc::ecs::internal::MetaWriter writer{forged.meta};
       writer.put<uint64_t>(pageCountAsked);
       writer.put<uint64_t>(1);
@@ -868,7 +893,7 @@ namespace {
       writer.put<uint64_t>(name.size());
       writer.putBytes(std::as_bytes(std::span{name}));
       writer.put<uint32_t>(1);
-      writer.put<uint32_t>(0);
+      writer.put<uint32_t>(kind);
       writer.put<uint64_t>(valueBytes);
       writer.put<uint64_t>(frameNumbers.size());
       const uint64_t hash = sc::ecs::internal::hashOf(
@@ -882,6 +907,7 @@ namespace {
         writer.put<uint64_t>(packed);
         writer.put<uint64_t>(raw);
         writer.put<uint64_t>(hash);
+        writer.putAll<uint64_t>(mask);
       }
       writer.put<uint64_t>(globalCount);
       writer.putBytes(globals);
@@ -970,6 +996,47 @@ TEST_CASE("sets in a save made on purpose are refused", "[ecs][save]") {
   SECTION("an area the state has not") { add(77); }
   SECTION("the common area") { add(0); }
   SECTION("more of them than there are") { forged.setCount = uint64_t{1} << 40; }
+  CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
+}
+
+TEST_CASE("bytes in a save made on purpose are refused by a custom component", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.custom<Health>(
+      "test/health", 2, [](const Health &health, sc::ecs::SaveWriter &writer) { writer.put(health); },
+      [](sc::ecs::SaveReader &reader) { return reader.get<Health>(); });
+  ForgedSave forged;
+  World to;
+  REQUIRE(loadWorld(to, schema, forged.image()).has_value());
+  World other;
+  forged.raw -= sizeof(Health);
+  CHECK(loadWorld(other, schema, forged.image()).error() == LoadError::Damaged);
+}
+
+TEST_CASE("sizes in a custom frame made on purpose are refused", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.custom<Health>(
+      "test/health", 1, [](const Health &, sc::ecs::SaveWriter &) {},
+      [](sc::ecs::SaveReader &) { return Health{}; });
+  // All zero, a size 0 for each of the components, fills it to the byte.
+  ForgedSave forged;
+  forged.kind = sc::ecs::internal::KIND_CUSTOM;
+  {
+    World to;
+    REQUIRE(loadWorld(to, schema, forged.image()).has_value());
+  }
+  SECTION("a size past the end of the frame") { forged.fill = std::byte{0xff}; }
+  SECTION("no room for the size of the last one") {
+    forged.raw -= 2;
+    forged.packed -= 2;
+  }
+  SECTION("bytes behind the last one") {
+    forged.flags = 0;
+    forged.mask.assign(sc::ecs::internal::PAGE_WORDS, 0);
+    forged.mask[0] = 1;
+  }
+  World to;
   CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
 }
 
@@ -1532,6 +1599,16 @@ TEST_CASE("a read function that fails is damage, with nothing left behind", "[ec
     });
     CHECK(loadWorld(to, schema, image).error() == LoadError::Damaged);
   }
+  SECTION("reads on into the next component, which is there in the file") {
+    SaveSchema schema;
+    schema.custom<Inventory>("test/inventory", 1, writeInventory, [](sc::ecs::SaveReader &reader) {
+      Inventory inventory = readInventory(reader);
+      CHECK(reader.left() == 0);
+      static_cast<void>(reader.get<uint8_t>());
+      return inventory;
+    });
+    CHECK(loadWorld(to, schema, image, sc::io::builtInCodecs(), 0).error() == LoadError::Damaged);
+  }
   SECTION("throws") {
     SaveSchema schema;
     int calls = 0;
@@ -1546,6 +1623,65 @@ TEST_CASE("a read function that fails is damage, with nothing left behind", "[ec
   // Nothing made stays: the column has no component of the page.
   if (const auto *const column = to.findColumn<Inventory>()) {
     CHECK_FALSE(column->hasComponents());
+  }
+}
+
+TEST_CASE("a failure finds the one component a read function reads wrong", "[ecs][save]") {
+  sc::threading::init();
+  // Among thousands, the one that writes more than read takes.
+  SaveSchema schema;
+  schema.custom<Health>(
+      "test/health", 1,
+      [](const Health &health, sc::ecs::SaveWriter &writer) {
+        writer.put(health.value);
+        if (health.value == 7000) {
+          writer.put<uint16_t>(1);
+        }
+      },
+      [](sc::ecs::SaveReader &reader) { return Health{reader.get<int32_t>()}; });
+  World from;
+  Entity wrong{};
+  for (int32_t i = 0; i < 10000; ++i) {
+    const Entity entity = from.create();
+    from.emplace<Health>(entity, i);
+    if (i == 7000) {
+      wrong = entity;
+    }
+  }
+  World to;
+  const auto loaded = loadWorld(to, schema, save(from, schema));
+  CHECK(loaded.error() == LoadError::Damaged);
+  CHECK(loaded.error().name == "test/health");
+  CHECK(loaded.error().index == sc::ecs::indexOf(wrong));
+  CHECK(loaded.error().unread == sizeof(uint16_t));
+}
+
+TEST_CASE("a read function says with skip what it passes over", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema good;
+  good.custom<Inventory>("test/inventory", 1, writeInventory, readInventory);
+  World from;
+  fillInventories(from, 300);
+  const std::vector<std::byte> image = save(from, good);
+
+  SECTION("all that is left") {
+    SaveSchema schema;
+    schema.custom<Inventory>("test/inventory", 1, writeInventory, [](sc::ecs::SaveReader &reader) {
+      Inventory inventory{.owner = reader.getString(), .items = {}};
+      reader.skip(reader.left());
+      return inventory;
+    });
+    World to;
+    CHECK(loadWorld(to, schema, image).has_value());
+  }
+  SECTION("not past the end") {
+    SaveSchema schema;
+    schema.custom<Inventory>("test/inventory", 1, writeInventory, [](sc::ecs::SaveReader &reader) {
+      reader.skip(reader.left() + 1);
+      return Inventory{};
+    });
+    World to;
+    CHECK(loadWorld(to, schema, image).error() == LoadError::Damaged);
   }
 }
 
@@ -1711,6 +1847,106 @@ TEST_CASE("a component saved as bytes migrates from older layouts", "[ecs][save]
     CHECK(loadWorld(to, now, image).error() == LoadError::OutOfMemory);
     CHECK_FALSE(to.column<NewPosition>().hasComponents());
   }
+}
+
+namespace {
+
+  struct NamedPosition {
+    float x = 0.0f;
+    std::string name;
+  };
+
+  SaveSchema namedSchema(uint32_t version) {
+    SaveSchema schema;
+    schema.custom<NamedPosition>(
+        "test/position", version,
+        [](const NamedPosition &position, sc::ecs::SaveWriter &writer) {
+          writer.put(position.x);
+          writer.putString(position.name);
+        },
+        [](sc::ecs::SaveReader &reader) {
+          if (reader.version() == 1) {
+            return NamedPosition{.x = reader.get<OldPosition>().x, .name = "old"};
+          }
+          const auto x = reader.get<float>();
+          return NamedPosition{.x = x, .name = reader.getString()};
+        });
+    return schema;
+  }
+
+} // namespace
+
+TEST_CASE("a custom component takes over from bytes", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema old;
+  old.bytes<OldPosition>("test/position", 1);
+  // A page with holes and full pages.
+  const uint32_t count = GENERATE(uint32_t{100}, PAGE_SIZE, (2 * PAGE_SIZE) + 3);
+  World from;
+  std::vector<Entity> entities;
+  for (uint32_t i = 0; i < count; ++i) {
+    const Entity entity = from.create();
+    from.emplace<OldPosition>(entity, static_cast<float>(i), 2.0f);
+    entities.push_back(entity);
+  }
+  const std::vector<std::byte> image = save(from, old);
+  World to;
+
+  SECTION("through its read function, every component in its place") {
+    const SaveSchema now = namedSchema(2);
+    REQUIRE(loadWorld(to, now, image).has_value());
+    bool same = true;
+    for (uint32_t i = 0; i < count; ++i) {
+      const NamedPosition &position = std::as_const(to).get<NamedPosition>(entities[i]);
+      same = same && position.x == static_cast<float>(i) && position.name == "old";
+    }
+    CHECK(same);
+    // And it is in the custom layout from then on.
+    World again;
+    REQUIRE(loadWorld(again, now, save(to, now)).has_value());
+    CHECK(std::as_const(again).get<NamedPosition>(entities[0]).name == "old");
+  }
+  SECTION("not with the same version, which read would take for its own") {
+    const auto loaded = loadWorld(to, namedSchema(1), image);
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().name == "test/position");
+  }
+  SECTION("a section is one component: reading more is damage") {
+    SaveSchema wrong;
+    wrong.custom<NamedPosition>(
+        "test/position", 2, [](const NamedPosition &, sc::ecs::SaveWriter &) {},
+        [](sc::ecs::SaveReader &reader) { return NamedPosition{.x = reader.get<NewPosition>().x, .name = {}}; });
+    const auto loaded = loadWorld(to, wrong, image);
+    CHECK(loaded.error() == LoadError::Damaged);
+    CHECK(loaded.error().name == "test/position");
+  }
+  SECTION("a section is one component: reading less is damage") {
+    SaveSchema shorter;
+    shorter.custom<NamedPosition>(
+        "test/position", 2, [](const NamedPosition &, sc::ecs::SaveWriter &) {},
+        [](sc::ecs::SaveReader &reader) { return NamedPosition{.x = reader.get<float>(), .name = {}}; });
+    const auto loaded = loadWorld(to, shorter, image);
+    CHECK(loaded.error() == LoadError::Damaged);
+    CHECK(loaded.error().name == "test/position");
+    CHECK(loaded.error().unread == sizeof(float));
+  }
+}
+
+TEST_CASE("a custom component takes over from a tag", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema old;
+  old.bytes<Marked>("test/position", 1);
+  World from;
+  const Entity entity = from.create();
+  from.emplace<Marked>(entity);
+  // A tag leaves nothing to read.
+  SaveSchema now;
+  now.custom<NamedPosition>(
+      "test/position", 2, [](const NamedPosition &, sc::ecs::SaveWriter &) {},
+      [](sc::ecs::SaveReader &) { return NamedPosition{.x = 1.0f, .name = "was a tag"}; });
+  World to;
+  REQUIRE(loadWorld(to, now, save(from, old)).has_value());
+  CHECK(std::as_const(to).get<NamedPosition>(entity).name == "was a tag");
 }
 
 TEST_CASE("a schema refuses a migration from the current version or of a custom component", "[ecs][save]") {
