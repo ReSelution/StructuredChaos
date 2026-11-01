@@ -31,6 +31,8 @@
 #include "sc/io/file_reader.hpp"
 #include "sc/threading/threading.hpp"
 
+#include "save_repair.hpp"
+
 namespace {
 
   using sc::ecs::Entity;
@@ -4072,5 +4074,44 @@ TEST_CASE("a save is the same on every platform", "[ecs][save]") {
                                               [&](sc::ecs::SaveReader &reader) { block = reader.getString(); });
     REQUIRE(found.has_value());
     CHECK(block == "block");
+  }
+}
+
+TEST_CASE("bytes changed behind the checksums neither crash a load nor its world", "[ecs][save]") {
+  sc::threading::init();
+  const std::vector<std::byte> seed = sc::ecs::test::fuzzSeed();
+  REQUIRE_FALSE(seed.empty());
+
+  SECTION("repairing what is whole changes nothing") {
+    std::vector<std::byte> same = seed;
+    sc::ecs::test::repairChecksums(same);
+    CHECK(same == seed);
+    sc::ecs::test::loadAndWalk(same);
+  }
+  SECTION("changed") {
+    sc::ecs::internal::SaveHeader header{};
+    std::memcpy(&header, seed.data(), sizeof(header));
+    const auto metaAt = static_cast<size_t>(header.metaOffset);
+    std::mt19937_64 random{20261101}; // NOLINT(bugprone-random-generator-seed): the same in every run
+    int loaded = 0;
+    constexpr int ROUNDS = 1500;
+    for (int round = 0; round < ROUNDS; ++round) {
+      std::vector<std::byte> image = seed;
+      const int changes = 1 + static_cast<int>(random() % 4);
+      for (int change = 0; change < changes; ++change) {
+        // Mostly the numbers of the meta block.
+        const size_t at = random() % 4 == 0 ? random() % image.size() : metaAt + (random() % (image.size() - metaAt));
+        image[at] = random() % 2 == 0 ? static_cast<std::byte>(random()) : image[at] ^ std::byte{1};
+      }
+      sc::ecs::test::repairChecksums(image);
+      World world;
+      if (loadWorld(world, sc::ecs::test::fuzzSchema(), image, sc::io::builtInCodecs(), 0).has_value()) {
+        ++loaded;
+      }
+      sc::ecs::test::loadAndWalk(image);
+    }
+    // Some of it must have got through, or this tests nothing behind the checksums.
+    CHECK(loaded > 0);
+    CHECK(loaded < ROUNDS);
   }
 }

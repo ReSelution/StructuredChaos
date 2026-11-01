@@ -40,6 +40,17 @@ test_ecs = executable(
 
 test('ECS Tests', test_ecs, env: test_env, timeout: test_timeout)
 
+# Not a test: run by hand, see the file. In the ASan build, where it finds something.
+if sc_asan and meson.get_compiler('cpp').has_argument('-fsanitize=fuzzer-no-link')
+  executable(
+    'fuzz_save',
+    sources: ['ecs/fuzz_save.cpp'],
+    cpp_args: ['-fsanitize=fuzzer-no-link'],
+    link_args: ['-fsanitize=fuzzer'],
+    dependencies: [sc_dep],
+  )
+endif
+
 # What must not compile, which no test in a program can say. Takes the flags from
 # compile_commands.json: a cross build has others, and tests the same rules natively.
 if not meson.is_cross_build()
