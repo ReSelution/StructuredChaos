@@ -918,12 +918,8 @@ namespace sc::ecs {
 
     // Takes on such a state in a world that has made no entity. False for one
     // that does not hold together, see EntityAllocator::restore. A set of
-    // components gets a new area for its next entity, past those of the state.
-    //
-    // TODO: the sets are not restored, as setIndex follows the order of first
-    // use, which another build may change. So a set made anew does not take up
-    // the free indices of its old area, and its entities lie apart from the
-    // old ones. Saving the area of a set needs a stable name per set.
+    // components gets a new area for its next entity, past those of the state,
+    // unless restoreSetArea gives it its old one.
     [[nodiscard]] bool restoreEntities(const internal::AllocatorState &state) {
       if (!m_entities.restore(state)) {
         return false;
@@ -932,6 +928,22 @@ namespace sc::ecs {
         m_nextArea = std::max(m_nextArea, area.number + 1);
       }
       return true;
+    }
+
+    // The area of the set at its internal::setIndex, 0 if it has made no entity
+    // here. Nothing may create next to it.
+    [[nodiscard]] uint32_t setArea(size_t set) {
+      m_setsCommitted.reach(reinterpret_cast<std::byte *>(m_setAreas.data()),
+                            (set + 1) * sizeof(std::atomic<uint32_t>));
+      return m_setAreas[set].load(std::memory_order_relaxed);
+    }
+
+    // The set goes on in an area of the state of restoreEntities: its next
+    // entities take up the free indices there and lie next to the old ones.
+    void restoreSetArea(size_t set, uint32_t area) {
+      m_setsCommitted.reach(reinterpret_cast<std::byte *>(m_setAreas.data()),
+                            (set + 1) * sizeof(std::atomic<uint32_t>));
+      m_setAreas[set].store(area, std::memory_order_relaxed);
     }
 
     // Keeps track of when the component of an entity was last added or may

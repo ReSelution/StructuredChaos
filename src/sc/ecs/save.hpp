@@ -44,6 +44,7 @@
 //   schema.skipEntitiesWith<Temporary>();
 //   schema.global<GameTime>("game/time", 1);
 //   schema.skipGlobal<Input>();
+//   schema.set<Position, Velocity>("game/moving");
 //
 //   WorldSaver saver{schema, sc::io::defaultCodec()};
 //   if (saver.snapshot(world)) {                 // at a schedule point: all that blocks
@@ -884,6 +885,22 @@ namespace sc::ecs {
       addGlobal<T>(std::move(name), version, 0, std::move(write), std::move(read));
     }
 
+    // Entities created with this set of components (World::create<Components...>)
+    // go on in their old area after loading: they take up the free indices
+    // there and lie next to the entities that were loaded. Without a name a set
+    // gets a new area, which only costs that. A set in a save that the schema no
+    // longer names is left alone, nothing depends on it.
+    template<typename... Components>
+    void set(std::string name) {
+      static_assert(sizeof...(Components) != 0);
+      const size_t index = internal::setIndex<std::remove_cvref_t<Components>...>();
+      if (name.empty() || m_dropped.contains(name) || hasName(name) ||
+          std::ranges::contains(m_sets, index, &NamedSet::index)) {
+        throw std::logic_error("sc::ecs: a set or name twice in a SaveSchema");
+      }
+      m_sets.push_back({.name = std::move(name), .index = index});
+    }
+
     // The global value of type T never goes into a save: what is made anew
     // each run, such as the input.
     template<typename T>
@@ -944,6 +961,11 @@ namespace sc::ecs {
     friend std::expected<void, LoadFailure> loadWorld(World &, const SaveSchema &, std::span<const std::byte>,
                                                     std::span<const io::Codec *const>, size_t);
 
+    struct NamedSet {
+      std::string name;
+      size_t index;
+    };
+
     struct EntityTest {
       internal::SavedColumn *column;
       internal::PageTest test;
@@ -1003,7 +1025,7 @@ namespace sc::ecs {
     }
 
     [[nodiscard]] bool hasName(std::string_view name) const {
-      return findGlobal(name) != nullptr ||
+      return findGlobal(name) != nullptr || std::ranges::contains(m_sets, name, &NamedSet::name) ||
              std::ranges::any_of(m_entries, [&](const auto &each) { return each->name == name; });
     }
 
@@ -1022,6 +1044,7 @@ namespace sc::ecs {
     std::vector<std::function<bool(Entity)>> m_livingTests;
     std::vector<std::unique_ptr<internal::SavedGlobal>> m_globals;
     std::vector<size_t> m_skippedGlobals;
+    std::vector<NamedSet> m_sets;
     ankerl::unordered_dense::set<std::string> m_dropped;
   };
 
@@ -1355,6 +1378,10 @@ namespace sc::ecs {
       // What is written from here on has a later tick.
       m_since = world.advanceTick() - 1;
       m_worldId = world.id();
+      m_setAreas.clear();
+      for (const SaveSchema::NamedSet &set: m_schema.m_sets) {
+        m_setAreas.push_back(world.setArea(set.index));
+      }
       m_globalCopies.resize(m_schema.m_globals.size());
       for (size_t i = 0; i < m_globalCopies.size(); ++i) {
         m_globalCopies[i].held = m_schema.m_globals[i]->save(world, m_globalCopies[i].page);
@@ -1436,6 +1463,7 @@ namespace sc::ecs {
         }
       }
       writeGlobals(writer);
+      writeSets(writer);
 
       const size_t metaOffset = at;
       size_t metaPacked = m_codec.pack(meta, out.subspan(at));
@@ -1662,13 +1690,38 @@ namespace sc::ecs {
           bytes += m_copies[i].size() * (FRAME_BYTES + sizeof(internal::PageMask));
         }
       }
-      bytes += sizeof(uint64_t);
+      bytes += sizeof(uint64_t) * 2;
+      for (const SaveSchema::NamedSet &set: m_schema.m_sets) {
+        bytes += sizeof(uint64_t) + sizeof(uint32_t) + set.name.size();
+      }
       for (size_t i = 0; i < m_globalCopies.size(); ++i) {
         // A list only gets shorter on the way.
         bytes += (sizeof(uint64_t) * 2) + sizeof(uint32_t) + m_schema.m_globals[i]->name.size() +
                  m_globalCopies[i].page.blob.size();
       }
       return bytes;
+    }
+
+    // An area that owns no page is not in the state: its set starts anew.
+    [[nodiscard]] bool inState(uint32_t area) const {
+      const auto found = std::ranges::lower_bound(m_state.areas, area, {}, &AllocatorArea::number);
+      return found != m_state.areas.end() && found->number == area;
+    }
+
+    void writeSets(internal::MetaWriter &writer) const {
+      uint64_t count = 0;
+      for (const uint32_t area: m_setAreas) {
+        count += area != 0 && inState(area) ? 1 : 0;
+      }
+      writer.put<uint64_t>(count);
+      for (size_t i = 0; i < m_setAreas.size(); ++i) {
+        if (m_setAreas[i] != 0 && inState(m_setAreas[i])) {
+          const std::string &name = m_schema.m_sets[i].name;
+          writer.put<uint64_t>(name.size());
+          writer.putBytes(std::as_bytes(std::span{name}));
+          writer.put<uint32_t>(m_setAreas[i]);
+        }
+      }
     }
 
     void writeGlobals(internal::MetaWriter &writer) const {
@@ -1816,6 +1869,8 @@ namespace sc::ecs {
     std::vector<std::vector<internal::PageCopy>> m_copies;
     // Of every global value of the schema.
     std::vector<GlobalCopy> m_globalCopies;
+    // Of every set of the schema, its area in the world, 0 for none.
+    std::vector<uint32_t> m_setAreas;
     // The pages of m_state by number, and where m_state has each.
     std::vector<PagePlace> m_places;
     std::vector<uint32_t> m_numbers;
@@ -2119,6 +2174,38 @@ namespace sc::ecs {
         } catch (...) {
           return Failed{std::in_place, LoadError::Damaged, name};
         }
+      }
+
+      // In an area of the state, each once: the areas the entities lie in, and
+      // past the common one, which belongs to no set.
+      uint64_t setCount = 0;
+      if (!reader.get(setCount)) {
+        return Failed{LoadError::Damaged};
+      }
+      std::vector<std::pair<size_t, uint32_t>> setAreas;
+      for (uint64_t i = 0; i < setCount; ++i) {
+        uint64_t nameSize = 0;
+        std::string name;
+        uint32_t area = 0;
+        if (!reader.get(nameSize) || !reader.getString(name, nameSize) || !reader.get(area)) {
+          return Failed{LoadError::Damaged};
+        }
+        const auto found = std::ranges::lower_bound(state.areas, area, {}, &internal::AllocatorState::Area::number);
+        if (found == state.areas.end() || found->number != area || area < internal::EntityAllocator::FIRST_AREA) {
+          return Failed{std::in_place, LoadError::Damaged, name};
+        }
+        const auto set = std::ranges::find(schema.m_sets, name, &SaveSchema::NamedSet::name);
+        if (set == schema.m_sets.end()) {
+          continue;
+        }
+        if (std::ranges::contains(setAreas, set->index, [](const auto &each) { return each.first; }) ||
+            std::ranges::contains(setAreas, area, [](const auto &each) { return each.second; })) {
+          return Failed{std::in_place, LoadError::Damaged, name};
+        }
+        setAreas.emplace_back(set->index, area);
+      }
+      for (const auto &[set, area]: setAreas) {
+        world.restoreSetArea(set, area);
       }
       if (!reader.done()) {
         return Failed{LoadError::Damaged};

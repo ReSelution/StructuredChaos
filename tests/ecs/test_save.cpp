@@ -173,6 +173,66 @@ TEST_CASE("a saved world comes back the same", "[ecs][save]") {
   }
 }
 
+TEST_CASE("a named set goes on in its area after loading", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  schema.bytes<Health>("test/health", 1);
+  schema.set<Position, Health>("test/unit");
+  World from;
+  const Entity first = from.create<Position, Health>();
+  const Entity second = from.create<Position, Health>();
+  const uint32_t page = sc::ecs::indexOf(first) >> sc::ecs::PAGE_BITS;
+  REQUIRE(sc::ecs::indexOf(second) >> sc::ecs::PAGE_BITS == page);
+  const std::vector<std::byte> image = save(from, schema);
+
+  SECTION("whatever the order of first use, also of the components") {
+    World to;
+    REQUIRE(loadWorld(to, schema, image).has_value());
+    const Entity next = to.create<Health, Position>();
+    CHECK(sc::ecs::indexOf(next) >> sc::ecs::PAGE_BITS == page);
+    CHECK(next != first);
+    CHECK(next != second);
+  }
+  SECTION("not without a name") {
+    SaveSchema plain;
+    plain.bytes<Position>("test/position", 1);
+    plain.bytes<Health>("test/health", 1);
+    World to;
+    REQUIRE(loadWorld(to, plain, save(from, plain)).has_value());
+    CHECK(sc::ecs::indexOf(to.create<Position, Health>()) >> sc::ecs::PAGE_BITS != page);
+  }
+  SECTION("a name the schema no longer has is left alone") {
+    SaveSchema later;
+    later.bytes<Position>("test/position", 1);
+    later.bytes<Health>("test/health", 1);
+    World to;
+    REQUIRE(loadWorld(to, later, image).has_value());
+    CHECK(sc::ecs::indexOf(to.create<Position, Health>()) >> sc::ecs::PAGE_BITS != page);
+  }
+  SECTION("a set that has made nothing is not in a save") {
+    SaveSchema more;
+    more.bytes<Position>("test/position", 1);
+    more.bytes<Health>("test/health", 1);
+    more.set<Position, Health>("test/unit");
+    more.set<Position>("test/lone");
+    World to;
+    REQUIRE(loadWorld(to, more, save(from, more)).has_value());
+    CHECK(sc::ecs::indexOf(to.create<Position>()) >> sc::ecs::PAGE_BITS != page);
+  }
+}
+
+TEST_CASE("a schema refuses a set twice", "[ecs][save]") {
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  schema.set<Position, Health>("test/unit");
+  CHECK_THROWS_AS((schema.set<Health, Position>("test/other")), std::logic_error);
+  CHECK_THROWS_AS(schema.set<Health>("test/unit"), std::logic_error);
+  CHECK_THROWS_AS(schema.set<Health>("test/position"), std::logic_error);
+  CHECK_THROWS_AS(schema.set<Health>(""), std::logic_error);
+  CHECK_THROWS_AS(schema.bytes<Health>("test/unit", 1), std::logic_error);
+}
+
 TEST_CASE("a failure names the component", "[ecs][save]") {
   sc::threading::init();
   SaveSchema schema;
@@ -728,6 +788,8 @@ namespace {
     uint64_t pageCountAsked = 1;
     uint64_t globalCount = 0;
     std::vector<std::byte> globals;
+    uint64_t setCount = 0;
+    std::vector<std::byte> sets;
 
     [[nodiscard]] std::vector<std::byte> image() const {
       Forged forged;
@@ -765,6 +827,8 @@ namespace {
       }
       writer.put<uint64_t>(globalCount);
       writer.putBytes(globals);
+      writer.put<uint64_t>(setCount);
+      writer.putBytes(sets);
       return forged.image();
     }
   };
@@ -828,6 +892,27 @@ TEST_CASE("global values in a save made on purpose are refused", "[ecs][save]") 
     forged.globalCount = uint64_t{1} << 40;
     CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
   }
+}
+
+TEST_CASE("sets in a save made on purpose are refused", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Health>("test/health", 1);
+  schema.set<Health>("test/set");
+  ForgedSave forged;
+  const auto add = [&](uint32_t area) {
+    const std::string name = "test/set";
+    sc::ecs::internal::MetaWriter writer{forged.sets};
+    writer.put<uint64_t>(name.size());
+    writer.putBytes(std::as_bytes(std::span{name}));
+    writer.put<uint32_t>(area);
+    ++forged.setCount;
+  };
+  World to;
+  SECTION("an area the state has not") { add(77); }
+  SECTION("the common area") { add(0); }
+  SECTION("more of them than there are") { forged.setCount = uint64_t{1} << 40; }
+  CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
 }
 
 TEST_CASE("a save of a codec not given is refused by frame", "[ecs][save]") {
