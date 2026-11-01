@@ -47,6 +47,7 @@
 //   schema.global<GameTime>("game/time", 1);
 //   schema.skipGlobal<Input>();
 //   schema.set<Position, Velocity>("game/moving");
+//   schema.block("game/scripts", 3, writeScripts, readScripts);   // what is not in the world
 //
 //   WorldSaver saver{schema, sc::io::defaultCodec()};
 //   if (saver.snapshot(world)) {                 // at a schedule point: all that blocks
@@ -74,6 +75,8 @@ namespace sc::ecs::internal {
 
   template<typename T>
   class TypedGlobal;
+
+  struct BlockAccess;
 
 } // namespace sc::ecs::internal
 
@@ -118,6 +121,16 @@ namespace sc::ecs {
     static constexpr uint32_t NO_INDEX = ~uint32_t{0};
     uint32_t index = NO_INDEX;
     uint64_t unread = 0;
+  };
+
+  // What a load that worked found out of step between save and schema, for a game
+  // to log or show: no error, as a block may be somebody else's or from before. A
+  // name spelt wrong shows up in both lists.
+  struct LoadReport {
+    // Blocks of the save that the schema does not name or drop, passed over.
+    std::vector<std::string> unusedBlocks;
+    // Blocks the schema reads and the save has not: their read was not called.
+    std::vector<std::string> missingBlocks;
   };
 
   // What the write function of SaveSchema::custom writes a component to.
@@ -228,6 +241,8 @@ namespace sc::ecs {
     template<typename T>
     friend class internal::TypedGlobal;
 
+    friend struct internal::BlockAccess;
+
     SaveReader(std::span<const std::byte> bytes, uint32_t version) noexcept : m_left(bytes), m_version(version) {}
 
     void fail() noexcept {
@@ -276,6 +291,10 @@ namespace sc::ecs::internal {
     // Of all from headerBytes up to the end of the header, known or not.
     uint64_t headerHash;
     uint64_t headerBytes;
+    // None yet. A later build sets them, without a new FORMAT_VERSION: one of the
+    // lower 32 bits this build does not know makes the save WrongFormat, for what
+    // it could not load right; those of the upper 32 bits it passes over.
+    uint64_t flags;
     uint32_t format;
     uint32_t metaCodec;
     uint32_t indexBits;
@@ -285,11 +304,36 @@ namespace sc::ecs::internal {
     uint64_t metaRaw;
     uint64_t metaHash;
     uint64_t fileBytes;
+    // The blocks of SaveSchema::block lie here, between the frames and the meta
+    // block, which ends the file; to be found with only the header at hand.
+    uint64_t blocksOffset;
+    uint64_t blocksBytes;
   };
-  static_assert(sizeof(SaveHeader) == 80 && std::has_unique_object_representations_v<SaveHeader>);
+  static_assert(sizeof(SaveHeader) == 104 && std::has_unique_object_representations_v<SaveHeader>);
+
+  // In front of a block, its name right behind. A damaged one ends the way to
+  // those behind it, so it has a checksum of its own, apart from the one of what
+  // the block holds: a damaged block harms only whoever reads that one.
+  struct BlockHead {
+    // Of all from nameBytes up to the end of the name.
+    uint64_t headHash;
+    uint64_t nameBytes;
+    uint64_t packed;
+    uint64_t raw;
+    uint64_t hash;
+    uint32_t version;
+    uint32_t codec;
+  };
+  static_assert(sizeof(BlockHead) == 48 && std::has_unique_object_representations_v<BlockHead>);
+
+  inline constexpr uint64_t KNOWN_REQUIRED_FLAGS = 0;
+  inline constexpr uint64_t REQUIRED_FLAGS_MASK = 0xffff'ffff;
 
   // Where SaveHeader::headerHash starts counting.
   inline constexpr size_t HEADER_HASHED_FROM = offsetof(SaveHeader, headerBytes);
+  inline constexpr size_t BLOCK_HASHED_FROM = offsetof(BlockHead, nameBytes);
+  // What a block may unpack to at most: a larger number is damage.
+  inline constexpr uint64_t MAX_BLOCK_BYTES = uint64_t{64} << 30;
 
   [[nodiscard]] inline uint64_t hashOf(std::span<const std::byte> bytes) noexcept {
     return sc::hash(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
@@ -732,6 +776,15 @@ namespace sc::ecs::internal {
     uint64_t valueBytes = 0;
   };
 
+  // A block of SaveSchema::block.
+  struct SavedBlock {
+    std::string name;
+    uint32_t version;
+    std::function<void(SaveWriter &)> write;
+    // Empty for one that is only ever read with readSaveBlock.
+    std::function<void(SaveReader &)> read;
+  };
+
   template<typename T>
   class TypedGlobal final : public SavedGlobal {
   public:
@@ -970,6 +1023,41 @@ namespace sc::ecs {
       m_sets.push_back({.name = std::move(name), .index = index});
     }
 
+    // A block of the save for what is neither a component nor a global value:
+    // the state of scripts, a replay, whatever a mod keeps. What is in it is the
+    // caller's own. write(SaveWriter &) runs in the snapshot, so that it holds what
+    // goes with the world of that moment; read(SaveReader &) runs in loadWorld on
+    // its thread, once all components are there, and may use the world.
+    //
+    // read gets all of the block and has to take all of it, as for a component,
+    // see SaveReader; an older version it reads through SaveReader::version, a
+    // newer one is LoadError::ComponentMismatch. Handles in it are invalid after
+    // loading if their entity was left out; putEntities takes them out of a list.
+    //
+    // A load that fails later, on another block too, leaves behind what read did:
+    // the world is thrown away then, but what read changed outside of it is not.
+    // So read takes what it finds to the side, and the game puts it to use once
+    // loadWorld has come back well. Blocks are read in the order they were saved.
+    //
+    // A block the schema does not name is passed over, also if damaged: it may be
+    // somebody else's, unlike a component, which changes the world. One it names
+    // and the save has not: read is not called. Both are no error, LoadReport says
+    // which they were, and so shows a name spelt wrong.
+    template<typename Write, typename Read>
+    void block(std::string name, uint32_t version, Write write, Read read) {
+      static_assert(std::is_invocable_v<Write &, SaveWriter &>);
+      static_assert(std::is_invocable_v<Read &, SaveReader &>);
+      addBlock(std::move(name), version, std::move(write), std::move(read));
+    }
+
+    // The same for a block that loadWorld has no use for, as a picture for the
+    // menu of saves: read it with readSaveBlock, without loading the world.
+    template<typename Write>
+    void block(std::string name, uint32_t version, Write write) {
+      static_assert(std::is_invocable_v<Write &, SaveWriter &>);
+      addBlock(std::move(name), version, std::move(write), {});
+    }
+
     // The global value of type T never goes into a save: what is made anew
     // each run, such as the input.
     template<typename T>
@@ -983,7 +1071,7 @@ namespace sc::ecs {
 
     // A component of this name in a save is left out when it is loaded, so
     // that a type may leave the game without making old saves useless. The
-    // same for a global value.
+    // same for a global value, and a block is then not reported as unused.
     void dropOnLoad(std::string name) {
       if (hasName(name)) {
         throw std::logic_error("sc::ecs: a name both saved and dropped by a SaveSchema");
@@ -1027,8 +1115,17 @@ namespace sc::ecs {
 
   private:
     friend class WorldSaver;
-    friend std::expected<void, LoadFailure> loadWorld(World &, const SaveSchema &, std::span<const std::byte>,
+    friend std::expected<LoadReport, LoadFailure> loadWorld(World &, const SaveSchema &, std::span<const std::byte>,
                                                     std::span<const io::Codec *const>, size_t);
+
+    void addBlock(std::string name, uint32_t version, std::function<void(SaveWriter &)> write,
+                  std::function<void(SaveReader &)> read) {
+      if (name.empty() || m_dropped.contains(name) || hasName(name)) {
+        throw std::logic_error("sc::ecs: a block or name twice in a SaveSchema");
+      }
+      m_blocks.push_back(
+          {.name = std::move(name), .version = version, .write = std::move(write), .read = std::move(read)});
+    }
 
     struct NamedSet {
       std::string name;
@@ -1095,6 +1192,7 @@ namespace sc::ecs {
 
     [[nodiscard]] bool hasName(std::string_view name) const {
       return findGlobal(name) != nullptr || std::ranges::contains(m_sets, name, &NamedSet::name) ||
+             std::ranges::contains(m_blocks, name, &internal::SavedBlock::name) ||
              std::ranges::any_of(m_entries, [&](const auto &each) { return each->name == name; });
     }
 
@@ -1114,6 +1212,7 @@ namespace sc::ecs {
     std::vector<std::unique_ptr<internal::SavedGlobal>> m_globals;
     std::vector<size_t> m_skippedGlobals;
     std::vector<NamedSet> m_sets;
+    std::vector<internal::SavedBlock> m_blocks;
     ankerl::unordered_dense::set<std::string> m_dropped;
   };
 
@@ -1356,6 +1455,12 @@ namespace sc::ecs {
           total += raw != 0 ? std::max(raw, m_codec.maxPacked(raw)) : 0;
         }
       }
+      for (size_t i = 0; i < m_blockCopies.size(); ++i) {
+        // A list only gets shorter on the way.
+        const size_t raw = m_blockCopies[i].blob.size();
+        total += sizeof(internal::BlockHead) + m_schema.m_blocks[i].name.size() +
+                 (raw != 0 ? std::max(raw, m_codec.maxPacked(raw)) : 0);
+      }
       const size_t meta = metaBytesAtMost();
       return total + std::max(meta, m_codec.maxPacked(meta));
     }
@@ -1449,6 +1554,14 @@ namespace sc::ecs {
       // What is written from here on has a later tick.
       m_since = world.advanceTick() - 1;
       m_worldId = world.id();
+      m_blockCopies.resize(m_schema.m_blocks.size());
+      for (size_t i = 0; i < m_blockCopies.size(); ++i) {
+        internal::PageCopy &copy = m_blockCopies[i];
+        copy.blob.clear();
+        copy.lists.clear();
+        SaveWriter writer{copy.blob, copy.lists};
+        m_schema.m_blocks[i].write(writer);
+      }
       m_setAreas.clear();
       for (const SaveSchema::NamedSet &set: m_schema.m_sets) {
         m_setAreas.push_back(world.setArea(set.index));
@@ -1514,6 +1627,9 @@ namespace sc::ecs {
     // Behind the frames, which end at the place: what to find them by, and the
     // header in front of them. Returns the size of the save.
     size_t finish(std::span<std::byte> out, size_t at, std::span<const FrameJob> jobs) {
+      const size_t blocksOffset = at;
+      at = writeBlocks(out, at);
+      const size_t blocksBytes = at - blocksOffset;
       std::vector<std::byte> meta;
       meta.reserve(metaBytesAtMost());
       internal::MetaWriter writer{meta};
@@ -1550,6 +1666,7 @@ namespace sc::ecs {
           .magic = internal::SAVE_MAGIC,
           .headerHash = 0,
           .headerBytes = sizeof(internal::SaveHeader),
+          .flags = 0,
           .format = internal::FORMAT_VERSION,
           .metaCodec = metaCodec,
           .indexBits = INDEX_BITS,
@@ -1559,6 +1676,8 @@ namespace sc::ecs {
           .metaRaw = meta.size(),
           .metaHash = internal::hashOf(out.subspan(metaOffset, metaPacked)),
           .fileBytes = at,
+          .blocksOffset = blocksOffset,
+          .blocksBytes = blocksBytes,
       };
       header.headerHash = internal::hashOf(std::as_bytes(std::span{&header, 1}).subspan(internal::HEADER_HASHED_FROM));
       std::memcpy(out.data(), &header, sizeof(header));
@@ -1773,6 +1892,41 @@ namespace sc::ecs {
       return bytes;
     }
 
+    // Each behind the other, from the place on. Returns where they end.
+    [[nodiscard]] size_t writeBlocks(std::span<std::byte> out, size_t at) const {
+      std::vector<std::byte> gathered;
+      for (size_t i = 0; i < m_blockCopies.size(); ++i) {
+        const internal::SavedBlock &block = m_schema.m_blocks[i];
+        gatherGlobal(m_blockCopies[i], gathered);
+        const size_t nameAt = at + sizeof(internal::BlockHead);
+        const size_t dataAt = nameAt + block.name.size();
+        std::memcpy(out.data() + nameAt, block.name.data(), block.name.size());
+        internal::BlockHead head{.headHash = 0,
+                                 .nameBytes = block.name.size(),
+                                 .packed = 0,
+                                 .raw = gathered.size(),
+                                 .hash = 0,
+                                 .version = block.version,
+                                 .codec = io::NONE_CODEC_ID};
+        if (!gathered.empty()) {
+          head.packed = m_codec.pack(gathered, out.subspan(dataAt));
+          head.codec = m_codec.id();
+          if (head.packed >= gathered.size()) {
+            std::memcpy(out.data() + dataAt, gathered.data(), gathered.size());
+            head.packed = gathered.size();
+            head.codec = io::NONE_CODEC_ID;
+          }
+        }
+        head.hash = internal::hashOf(out.subspan(dataAt, static_cast<size_t>(head.packed)));
+        std::memcpy(out.data() + at, &head, sizeof(head));
+        head.headHash = internal::hashOf(out.subspan(at + internal::BLOCK_HASHED_FROM,
+                                                     sizeof(head) - internal::BLOCK_HASHED_FROM + block.name.size()));
+        std::memcpy(out.data() + at, &head, sizeof(head));
+        at = dataAt + static_cast<size_t>(head.packed);
+      }
+      return at;
+    }
+
     // An area that owns no page is not in the state: its set starts anew.
     [[nodiscard]] bool inState(uint32_t area) const {
       const auto found = std::ranges::lower_bound(m_state.areas, area, {}, &AllocatorArea::number);
@@ -1954,6 +2108,8 @@ namespace sc::ecs {
     std::vector<std::vector<internal::PageCopy>> m_copies;
     // Of every global value of the schema.
     std::vector<GlobalCopy> m_globalCopies;
+    // Of every block of the schema, what its write function wrote.
+    std::vector<internal::PageCopy> m_blockCopies;
     // Of every set of the schema, its area in the world, 0 for none.
     std::vector<uint32_t> m_setAreas;
     // The pages of m_state by number, and where m_state has each.
@@ -1978,6 +2134,160 @@ namespace sc::ecs {
     std::atomic<bool> m_writing{false};
   };
 
+} // namespace sc::ecs
+
+namespace sc::ecs::internal {
+
+  // What only needs the header. A save is input from outside, so whatever else
+  // is read from it is checked against this first.
+  [[nodiscard]] inline std::expected<SaveHeader, LoadError> readSaveHeader(std::span<const std::byte> image) {
+    SaveHeader header{};
+    if (image.size() < sizeof(header)) {
+      return std::unexpected(LoadError::NotASave);
+    }
+    std::memcpy(&header, image.data(), sizeof(header));
+    if (header.magic != SAVE_MAGIC) {
+      return std::unexpected(LoadError::NotASave);
+    }
+    if (header.headerBytes < sizeof(header) || header.headerBytes > image.size() ||
+        hashOf(image.subspan(HEADER_HASHED_FROM, static_cast<size_t>(header.headerBytes) - HEADER_HASHED_FROM)) !=
+            header.headerHash) {
+      return std::unexpected(LoadError::Damaged);
+    }
+    if (header.format != FORMAT_VERSION || header.indexBits != INDEX_BITS || header.pageBits != PAGE_BITS ||
+        (header.flags & REQUIRED_FLAGS_MASK & ~KNOWN_REQUIRED_FLAGS) != 0) {
+      return std::unexpected(LoadError::WrongFormat);
+    }
+    // Header, frames, blocks, meta block, in this order and nothing behind.
+    if (header.fileBytes != image.size() || header.metaOffset < header.headerBytes ||
+        header.metaOffset > image.size() || header.metaPacked != image.size() - header.metaOffset ||
+        header.metaRaw > MAX_META_BYTES || header.blocksOffset < header.headerBytes ||
+        header.blocksOffset > header.metaOffset || header.blocksBytes != header.metaOffset - header.blocksOffset) {
+      return std::unexpected(LoadError::Damaged);
+    }
+    return header;
+  }
+
+  struct BlockPlace {
+    std::string_view name;
+    BlockHead head;
+    std::span<const std::byte> packed;
+  };
+
+  // Calls the function with every block until it returns false. False if the way
+  // through them is damaged. What a block holds is not looked at.
+  template<typename Function>
+  [[nodiscard]] bool eachBlock(std::span<const std::byte> image, const SaveHeader &header, Function function) {
+    std::span<const std::byte> left =
+        image.subspan(static_cast<size_t>(header.blocksOffset), static_cast<size_t>(header.blocksBytes));
+    while (!left.empty()) {
+      BlockHead head{};
+      if (left.size() < sizeof(head)) {
+        return false;
+      }
+      std::memcpy(&head, left.data(), sizeof(head));
+      const size_t room = left.size() - sizeof(head);
+      if (head.nameBytes > room || head.packed > room - head.nameBytes || head.raw > MAX_BLOCK_BYTES) {
+        return false;
+      }
+      const auto nameBytes = static_cast<size_t>(head.nameBytes);
+      if (hashOf(left.subspan(BLOCK_HASHED_FROM, sizeof(head) - BLOCK_HASHED_FROM + nameBytes)) != head.headHash) {
+        return false;
+      }
+      const std::string_view name{reinterpret_cast<const char *>(left.data()) + sizeof(head), nameBytes};
+      const std::span<const std::byte> packed =
+          left.subspan(sizeof(head) + nameBytes, static_cast<size_t>(head.packed));
+      if (!function(BlockPlace{.name = name, .head = head, .packed = packed})) {
+        return true;
+      }
+      left = left.subspan(sizeof(head) + nameBytes + packed.size());
+    }
+    return true;
+  }
+
+  struct BlockAccess {
+    // Unpacks the block and gives it to the function, which has to take all of it.
+    // Whatever it throws but std::bad_alloc counts as damage.
+    template<typename Read>
+    [[nodiscard]] static std::expected<void, LoadFailure> read(const BlockPlace &block,
+                                                               std::span<const io::Codec *const> codecs, Read &read) {
+      const auto failed = [&](LoadError error) {
+        return std::unexpected(LoadFailure{error, std::string{block.name}});
+      };
+      if (hashOf(block.packed) != block.head.hash) {
+        return failed(LoadError::Damaged);
+      }
+      const auto found = std::ranges::find_if(
+          codecs, [&](const io::Codec *codec) { return codec->id() == block.head.codec; });
+      if (found == codecs.end()) {
+        return failed(LoadError::UnknownCodec);
+      }
+      const auto raw = static_cast<size_t>(block.head.raw);
+      // Not touched before it is unpacked to: a size in a damaged file asks for
+      // no memory that way.
+      const auto bytes = std::make_unique_for_overwrite<std::byte[]>(raw);
+      const std::span<std::byte> whole{bytes.get(), raw};
+      if (raw != 0 && !(*found)->unpack(block.packed, whole)) {
+        return failed(LoadError::Damaged);
+      }
+      SaveReader reader{whole, block.head.version};
+      try {
+        read(reader);
+      } catch (const std::bad_alloc &) {
+        throw;
+      } catch (...) {
+        return failed(LoadError::Damaged);
+      }
+      if (reader.failed() || reader.left() != 0) {
+        LoadFailure failure{LoadError::Damaged, std::string{block.name}};
+        failure.unread = reader.failed() ? 0 : reader.left();
+        return std::unexpected(std::move(failure));
+      }
+      return {};
+    }
+  };
+
+} // namespace sc::ecs::internal
+
+namespace sc::ecs {
+
+  // Reads one block of a save without loading the world, as for the menu of
+  // saves, from the bytes of the file. Only the header and the blocks up to this
+  // one are looked at. read(SaveReader &) gets all of it and has to take all of
+  // it, as in loadWorld. True if it has run, false if the save has no such block.
+  template<typename Read>
+  [[nodiscard]] std::expected<bool, LoadFailure>
+  readSaveBlock(std::span<const std::byte> image, std::string_view name, Read read,
+                std::span<const io::Codec *const> codecs = io::builtInCodecs()) {
+    static_assert(std::is_invocable_v<Read &, SaveReader &>);
+    const auto header = internal::readSaveHeader(image);
+    if (!header) {
+      return std::unexpected(LoadFailure{header.error()});
+    }
+    try {
+      std::optional<internal::BlockPlace> found;
+      const bool whole = internal::eachBlock(image, *header, [&](const internal::BlockPlace &block) {
+        if (block.name == name) {
+          found = block;
+          return false;
+        }
+        return true;
+      });
+      if (!whole) {
+        return std::unexpected(LoadFailure{LoadError::Damaged});
+      }
+      if (!found) {
+        return false;
+      }
+      if (auto done = internal::BlockAccess::read(*found, codecs, read); !done) {
+        return std::unexpected(std::move(done.error()));
+      }
+      return true;
+    } catch (const std::bad_alloc &) {
+      return std::unexpected(LoadFailure{LoadError::OutOfMemory, std::string{name}});
+    }
+  }
+
   // Fills a world that has no entities and no components from a save, which is
   // input from outside: whatever is wrong with it comes back as a LoadError,
   // and what is checked is checked before anything is written for it. What a
@@ -1988,7 +2298,7 @@ namespace sc::ecs {
   //
   // The components are unpacked on the calling thread and at most helpers
   // threads of the pool. Throws std::logic_error for a world that was used.
-  [[nodiscard]] inline std::expected<void, LoadFailure>
+  [[nodiscard]] inline std::expected<LoadReport, LoadFailure>
   loadWorld(World &world, const SaveSchema &schema, std::span<const std::byte> image,
             std::span<const io::Codec *const> codecs = io::builtInCodecs(), size_t helpers = SIZE_MAX) {
     using internal::PageMask;
@@ -2002,28 +2312,13 @@ namespace sc::ecs {
       throw std::logic_error("sc::ecs: loading into a world that has components");
     }
 
-    internal::SaveHeader header{};
-    if (image.size() < sizeof(header)) {
-      return Failed{LoadError::NotASave};
+    const auto readHeader = internal::readSaveHeader(image);
+    if (!readHeader) {
+      return Failed{readHeader.error()};
     }
-    std::memcpy(&header, image.data(), sizeof(header));
-    if (header.magic != internal::SAVE_MAGIC) {
-      return Failed{LoadError::NotASave};
-    }
-    if (header.headerBytes < sizeof(header) || header.headerBytes > image.size() ||
-        internal::hashOf(image.subspan(internal::HEADER_HASHED_FROM,
-                                       static_cast<size_t>(header.headerBytes) - internal::HEADER_HASHED_FROM)) !=
-            header.headerHash) {
-      return Failed{LoadError::Damaged};
-    }
-    if (header.format != internal::FORMAT_VERSION || header.indexBits != INDEX_BITS || header.pageBits != PAGE_BITS) {
-      return Failed{LoadError::WrongFormat};
-    }
-    if (header.fileBytes != image.size() || header.metaOffset < header.headerBytes || header.metaOffset > image.size() ||
-        header.metaPacked != image.size() - header.metaOffset || header.metaRaw > internal::MAX_META_BYTES) {
-      return Failed{LoadError::Damaged};
-    }
-    const std::span<const std::byte> metaBlock = image.subspan(static_cast<size_t>(header.metaOffset));
+    const internal::SaveHeader &header = *readHeader;
+    const std::span<const std::byte> metaBlock =
+        image.subspan(static_cast<size_t>(header.metaOffset), static_cast<size_t>(header.metaPacked));
     if (internal::hashOf(metaBlock) != header.metaHash) {
       return Failed{LoadError::Damaged};
     }
@@ -2203,8 +2498,8 @@ namespace sc::ecs {
           }
         }
         // Within what is there for frames, without an overflow on the way.
-        if (frame.offset < header.headerBytes || frame.offset > header.metaOffset ||
-            frame.packed > header.metaOffset - frame.offset) {
+        if (frame.offset < header.headerBytes || frame.offset > header.blocksOffset ||
+            frame.packed > header.blocksOffset - frame.offset) {
           return Failed{LoadError::Damaged};
         }
         const TableItem &item = table[component];
@@ -2449,10 +2744,48 @@ namespace sc::ecs {
         }
         return Failed{std::move(result)};
       }
+
+      // Last: their read functions may use the world.
+      std::optional<LoadFailure> blockFailure;
+      std::vector<const internal::SavedBlock *> blocksSeen;
+      LoadReport report;
+      const bool whole = internal::eachBlock(image, header, [&](const internal::BlockPlace &block) {
+        const std::string current{block.name};
+        const auto known = std::ranges::find(schema.m_blocks, current, &internal::SavedBlock::name);
+        if (known == schema.m_blocks.end()) {
+          if (!schema.m_dropped.contains(current)) {
+            report.unusedBlocks.emplace_back(block.name);
+          }
+          return true;
+        }
+        if (!known->read) {
+          return true;
+        }
+        if (std::ranges::contains(blocksSeen, &*known)) {
+          blockFailure = LoadFailure{LoadError::Damaged, known->name};
+        } else if (block.head.version > known->version) {
+          blockFailure = LoadFailure{LoadError::ComponentMismatch, known->name};
+        } else if (auto done = internal::BlockAccess::read(block, codecs, known->read); !done) {
+          blockFailure = std::move(done.error());
+        }
+        blocksSeen.push_back(&*known);
+        return !blockFailure;
+      });
+      if (blockFailure) {
+        return Failed{std::move(*blockFailure)};
+      }
+      if (!whole) {
+        return Failed{LoadError::Damaged};
+      }
+      for (const internal::SavedBlock &block: schema.m_blocks) {
+        if (block.read && !std::ranges::contains(blocksSeen, &block)) {
+          report.missingBlocks.push_back(block.name);
+        }
+      }
+      return report;
     } catch (const std::bad_alloc &) {
       return Failed{LoadError::OutOfMemory};
     }
-    return {};
   }
 
   // For the functions of SaveSchema::custom and global, of a component or value

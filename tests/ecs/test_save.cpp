@@ -833,6 +833,7 @@ namespace {
     std::vector<std::byte> extra;
     // Instead of the size the header has.
     uint64_t askedHeaderBytes = 0;
+    uint64_t headerFlags = 0;
 
     [[nodiscard]] std::vector<std::byte> image() const {
       using sc::ecs::internal::hashOf;
@@ -842,6 +843,7 @@ namespace {
           .magic = sc::ecs::internal::SAVE_MAGIC,
           .headerHash = 0,
           .headerBytes = askedHeaderBytes != 0 ? askedHeaderBytes : headerBytes,
+          .flags = headerFlags,
           .format = sc::ecs::internal::FORMAT_VERSION,
           .metaCodec = sc::io::NONE_CODEC_ID,
           .indexBits = sc::ecs::INDEX_BITS,
@@ -851,6 +853,8 @@ namespace {
           .metaRaw = meta.size(),
           .metaHash = hashOf(meta),
           .fileBytes = headerBytes + frames.size() + meta.size(),
+          .blocksOffset = headerBytes + frames.size(),
+          .blocksBytes = 0,
       };
       std::vector<std::byte> out(sizeof(header));
       std::memcpy(out.data(), &header, sizeof(header));
@@ -882,6 +886,7 @@ namespace {
     uint32_t kind = sc::ecs::internal::KIND_BYTES;
     std::vector<std::byte> headerExtra;
     uint64_t askedHeaderBytes = 0;
+    uint64_t headerFlags = 0;
     std::byte fill{0};
     // Of a frame without FRAME_FULL.
     std::vector<uint64_t> mask;
@@ -890,6 +895,7 @@ namespace {
       Forged forged;
       forged.extra = headerExtra;
       forged.askedHeaderBytes = askedHeaderBytes;
+      forged.headerFlags = headerFlags;
       forged.frames.resize(sizeof(Health) * PAGE_SIZE, fill);
       sc::ecs::internal::MetaWriter writer{forged.meta};
       writer.put<uint64_t>(pageCountAsked);
@@ -2499,3 +2505,326 @@ TEST_CASE("saveNow saves the world on all threads", "[ecs][save]") {
     CHECK(std::as_const(to).get<Position>(entities[9]).x == std::as_const(from).get<Position>(entities[9]).x);
   }
 }
+
+namespace {
+
+  // What is not in the world.
+  struct Scripts {
+    std::string state;
+    std::vector<Entity> watched;
+  };
+
+  SaveSchema blockSchema(Scripts &scripts, uint32_t version = 1) {
+    SaveSchema schema;
+    schema.bytes<Position>("test/position", 1);
+    schema.skipEntitiesWith<Temporary>();
+    schema.block(
+        "test/scripts", version,
+        [&scripts](sc::ecs::SaveWriter &writer) {
+          writer.putString(scripts.state);
+          writer.putEntities(scripts.watched);
+        },
+        [&scripts](sc::ecs::SaveReader &reader) {
+          scripts.state = reader.getString();
+          scripts.watched = reader.getEntities();
+        });
+    return schema;
+  }
+
+  // Where what a block holds lies in a save with this one block: its end.
+  size_t endOfBlocks(std::span<const std::byte> image) {
+    sc::ecs::internal::SaveHeader header{};
+    std::memcpy(&header, image.data(), sizeof(header));
+    return static_cast<size_t>(header.blocksOffset + header.blocksBytes);
+  }
+
+} // namespace
+
+TEST_CASE("a block holds what is not in the world", "[ecs][save]") {
+  sc::threading::init();
+  Scripts scripts{.state = "level 3", .watched = {}};
+  const SaveSchema schema = blockSchema(scripts);
+  World from;
+  const Entity kept = from.create();
+  from.emplace<Position>(kept, 1.0f, 1.0f);
+  const Entity gone = from.create();
+  from.emplace<Temporary>(gone);
+  scripts.watched = {gone, kept};
+
+  SECTION("as it was at the snapshot, without what is left out") {
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    REQUIRE(saver.snapshot(from));
+    scripts.state = "later";
+    std::vector<std::byte> image(saver.maxImageBytes());
+    image.resize(saver.writeTo(image));
+    World to;
+    REQUIRE(loadWorld(to, schema, image).has_value());
+    CHECK(scripts.state == "level 3");
+    CHECK(scripts.watched == std::vector<Entity>{kept});
+  }
+  SECTION("with SaveCopy::Changed and saveNow as well") {
+    const SaveDir directory;
+    const std::filesystem::path path = directory.path / "world.sav";
+    WorldSaver saver{schema, sc::io::defaultCodec()};
+    REQUIRE(saver.snapshot(from, SaveCopy::Changed));
+    scripts.state = "second";
+    REQUIRE(saver.snapshot(from, SaveCopy::Changed));
+    std::vector<std::byte> image(saver.maxImageBytes());
+    image.resize(saver.writeTo(image));
+    scripts.state = "third";
+    REQUIRE(saver.saveNow(from, path).has_value());
+    scripts.state = "none";
+    World first;
+    REQUIRE(loadWorld(first, schema, image).has_value());
+    CHECK(scripts.state == "second");
+    World second;
+    REQUIRE(loadWorld(second, schema, fileBytes(path)).has_value());
+    CHECK(scripts.state == "third");
+  }
+  SECTION("read sees the world, which is there by then") {
+    SaveSchema schemaSeeing;
+    schemaSeeing.bytes<Position>("test/position", 1);
+    schemaSeeing.skipEntitiesWith<Temporary>();
+    World to;
+    bool seen = false;
+    schemaSeeing.block(
+        "test/seeing", 1, [](sc::ecs::SaveWriter &writer) { writer.put<uint8_t>(1); },
+        [&](sc::ecs::SaveReader &reader) {
+          static_cast<void>(reader.get<uint8_t>());
+          seen = to.contains<Position>(kept);
+        });
+    REQUIRE(loadWorld(to, schemaSeeing, save(from, schemaSeeing)).has_value());
+    CHECK(seen);
+  }
+  SECTION("many, large and empty, under a codec that packs") {
+    SaveSchema many;
+    many.bytes<Position>("test/position", 1);
+    many.skipEntitiesWith<Temporary>();
+    std::vector<std::byte> large(1 << 20, std::byte{7});
+    std::vector<std::byte> read;
+    int calls = 0;
+    many.block(
+        "test/large", 1, [&](sc::ecs::SaveWriter &writer) { writer.putBytes(large); },
+        [&](sc::ecs::SaveReader &reader) {
+          const auto bytes = reader.getBytes(reader.left());
+          read.assign(bytes.begin(), bytes.end());
+        });
+    many.block(
+        "test/empty", 1, [](sc::ecs::SaveWriter &) {}, [&](sc::ecs::SaveReader &) { ++calls; });
+    const std::vector<std::byte> image = save(from, many);
+    CHECK(image.size() < large.size() / 2);
+    World to;
+    REQUIRE(loadWorld(to, many, image).has_value());
+    CHECK(read == large);
+    CHECK(calls == 1);
+  }
+}
+
+TEST_CASE("what a schema does not know of blocks", "[ecs][save]") {
+  sc::threading::init();
+  Scripts scripts{.state = "level 3", .watched = {}};
+  const SaveSchema schema = blockSchema(scripts);
+  World from;
+  from.emplace<Position>(from.create(), 1.0f, 1.0f);
+  const std::vector<std::byte> image = save(from, schema);
+  World to;
+
+  SECTION("a block it does not name is passed over") {
+    SaveSchema other;
+    other.bytes<Position>("test/position", 1);
+    CHECK(loadWorld(to, other, image).has_value());
+  }
+  SECTION("also a damaged one") {
+    SaveSchema other;
+    other.bytes<Position>("test/position", 1);
+    std::vector<std::byte> damaged = image;
+    damaged[endOfBlocks(damaged) - 1] ^= std::byte{1};
+    CHECK(loadWorld(to, other, damaged).has_value());
+  }
+  SECTION("but not damage on the way through them") {
+    SaveSchema other;
+    other.bytes<Position>("test/position", 1);
+    std::vector<std::byte> damaged = image;
+    sc::ecs::internal::SaveHeader header{};
+    std::memcpy(&header, damaged.data(), sizeof(header));
+    damaged[static_cast<size_t>(header.blocksOffset) + sizeof(sc::ecs::internal::BlockHead)] ^= std::byte{1};
+    CHECK(loadWorld(to, other, damaged).error() == LoadError::Damaged);
+  }
+  SECTION("a damaged one it names is an error") {
+    std::vector<std::byte> damaged = image;
+    damaged[endOfBlocks(damaged) - 1] ^= std::byte{1};
+    const auto loaded = loadWorld(to, schema, damaged);
+    CHECK(loaded.error() == LoadError::Damaged);
+    CHECK(loaded.error().name == "test/scripts");
+  }
+  SECTION("one it names and the save has not: read is not called") {
+    SaveSchema more;
+    more.bytes<Position>("test/position", 1);
+    more.block(
+        "test/more", 1, [](sc::ecs::SaveWriter &) {},
+        [](sc::ecs::SaveReader &) { FAIL("read of a block the save has not"); });
+    CHECK(loadWorld(to, more, image).has_value());
+  }
+  SECTION("a newer version is refused, an older one read") {
+    Scripts older;
+    const SaveSchema oldest = blockSchema(older, 0);
+    const auto loaded = loadWorld(to, oldest, image);
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().name == "test/scripts");
+    Scripts later;
+    const SaveSchema newest = blockSchema(later, 2);
+    World other;
+    REQUIRE(loadWorld(other, newest, image).has_value());
+    CHECK(later.state == "level 3");
+  }
+}
+
+TEST_CASE("a load reports blocks out of step with the schema", "[ecs][save]") {
+  sc::threading::init();
+  const auto write = [](sc::ecs::SaveWriter &writer) { writer.put<uint8_t>(1); };
+  const auto read = [](sc::ecs::SaveReader &reader) { reader.skip(reader.left()); };
+  SaveSchema saved;
+  saved.block("game/scripts", 1, write, read);
+  saved.block("mod/extra", 1, write);
+  World from;
+  const std::vector<std::byte> image = save(from, saved);
+  World to;
+  using Names = std::vector<std::string>;
+
+  SECTION("nothing when they fit") {
+    const auto loaded = loadWorld(to, saved, image);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->unusedBlocks.empty());
+    CHECK(loaded->missingBlocks.empty());
+  }
+  SECTION("a name spelt wrong in both lists, and no error") {
+    SaveSchema wrong;
+    wrong.block("game/scrpits", 1, write, read);
+    wrong.block("mod/extra", 1, write);
+    const auto loaded = loadWorld(to, wrong, image);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->unusedBlocks == Names{"game/scripts"});
+    CHECK(loaded->missingBlocks == Names{"game/scrpits"});
+  }
+  SECTION("not a block that is dropped on purpose") {
+    SaveSchema dropping;
+    dropping.block("game/scripts", 1, write, read);
+    dropping.dropOnLoad("mod/extra");
+    const auto loaded = loadWorld(to, dropping, image);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->unusedBlocks.empty());
+  }
+  SECTION("not a block the schema only writes and the save has not") {
+    SaveSchema more;
+    more.block("game/scripts", 1, write, read);
+    more.block("mod/extra", 1, write);
+    more.block("game/preview", 1, write);
+    const auto loaded = loadWorld(to, more, image);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->missingBlocks.empty());
+  }
+}
+
+TEST_CASE("a read function of a block has to take all of it", "[ecs][save]") {
+  sc::threading::init();
+  const auto loadedWith = [](auto read) {
+    SaveSchema schema;
+    schema.block(
+        "test/block", 1, [](sc::ecs::SaveWriter &writer) { writer.put<uint32_t>(1); }, std::move(read));
+    World from;
+    World to;
+    return loadWorld(to, schema, save(from, schema));
+  };
+  CHECK(loadedWith([](sc::ecs::SaveReader &reader) { static_cast<void>(reader.get<uint32_t>()); }).has_value());
+  CHECK(loadedWith([](sc::ecs::SaveReader &reader) { reader.skip(reader.left()); }).has_value());
+  const auto less = loadedWith([](sc::ecs::SaveReader &reader) { static_cast<void>(reader.get<uint16_t>()); });
+  CHECK(less.error() == LoadError::Damaged);
+  CHECK(less.error().name == "test/block");
+  CHECK(less.error().unread == sizeof(uint16_t));
+  CHECK(loadedWith([](sc::ecs::SaveReader &reader) { static_cast<void>(reader.get<uint64_t>()); }).error() ==
+        LoadError::Damaged);
+  CHECK(loadedWith([](sc::ecs::SaveReader &) { throw std::runtime_error("test"); }).error() == LoadError::Damaged);
+}
+
+TEST_CASE("readSaveBlock reads a block without the world", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  schema.block("test/first", 1, [](sc::ecs::SaveWriter &writer) { writer.put<uint32_t>(1); });
+  schema.block("test/preview", 4, [](sc::ecs::SaveWriter &writer) { writer.putString("a picture"); });
+  World from;
+  from.emplace<Position>(from.create(), 1.0f, 1.0f);
+  std::vector<std::byte> image = save(from, schema);
+
+  SECTION("behind another, with its version") {
+    std::string text;
+    uint32_t version = 0;
+    const auto found = sc::ecs::readSaveBlock(image, "test/preview", [&](sc::ecs::SaveReader &reader) {
+      version = reader.version();
+      text = reader.getString();
+    });
+    REQUIRE(found.has_value());
+    CHECK(*found);
+    CHECK(text == "a picture");
+    CHECK(version == 4);
+  }
+  SECTION("loadWorld has no use for one without read") {
+    World to;
+    CHECK(loadWorld(to, schema, image).has_value());
+  }
+  SECTION("none of the name") {
+    const auto found = sc::ecs::readSaveBlock(image, "test/none", [](sc::ecs::SaveReader &) {
+      FAIL("read of a block the save has not");
+    });
+    REQUIRE(found.has_value());
+    CHECK_FALSE(*found);
+  }
+  SECTION("all of it or an error") {
+    const auto found = sc::ecs::readSaveBlock(image, "test/preview", [](sc::ecs::SaveReader &) {});
+    CHECK(found.error() == LoadError::Damaged);
+    CHECK(found.error().name == "test/preview");
+    CHECK(found.error().unread != 0);
+  }
+  SECTION("what the frames hold is not looked at") {
+    sc::ecs::internal::SaveHeader header{};
+    std::memcpy(&header, image.data(), sizeof(header));
+    image[static_cast<size_t>(header.headerBytes)] ^= std::byte{1};
+    std::string text;
+    CHECK(sc::ecs::readSaveBlock(image, "test/preview", [&](sc::ecs::SaveReader &reader) {
+            text = reader.getString();
+          }).has_value());
+    CHECK(text == "a picture");
+    World to;
+    CHECK(loadWorld(to, schema, image).error() == LoadError::Damaged);
+  }
+  SECTION("a damaged one") {
+    image[endOfBlocks(image) - 1] ^= std::byte{1};
+    const auto found = sc::ecs::readSaveBlock(image, "test/preview", [](sc::ecs::SaveReader &reader) {
+      reader.skip(reader.left());
+    });
+    CHECK(found.error() == LoadError::Damaged);
+    // The one in front of it is whole.
+    uint32_t value = 0;
+    CHECK(sc::ecs::readSaveBlock(image, "test/first", [&](sc::ecs::SaveReader &reader) {
+            value = reader.get<uint32_t>();
+          }).has_value());
+    CHECK(value == 1);
+  }
+  SECTION("not a save") {
+    const std::vector<std::byte> none(4096, std::byte{9});
+    const auto found = sc::ecs::readSaveBlock(none, "test/preview", [](sc::ecs::SaveReader &) {});
+    CHECK(found.error() == LoadError::NotASave);
+  }
+}
+
+TEST_CASE("a schema refuses a block twice", "[ecs][save]") {
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  const auto write = [](sc::ecs::SaveWriter &) {};
+  schema.block("test/block", 1, write);
+  CHECK_THROWS_AS(schema.block("test/block", 1, write), std::logic_error);
+  CHECK_THROWS_AS(schema.block("test/position", 1, write), std::logic_error);
+  CHECK_THROWS_AS(schema.block("", 1, write), std::logic_error);
+  CHECK_THROWS_AS(schema.bytes<Health>("test/block", 1), std::logic_error);
+}
+
