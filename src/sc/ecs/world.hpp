@@ -913,6 +913,15 @@ namespace sc::ecs {
       return m_columnList.first(m_columnCount.load(std::memory_order_acquire));
     }
 
+    // The numbers of the pages the world has, in the order they were made. Nothing
+    // may create next to it.
+    void pageNumbers(std::vector<uint32_t> &numbers) const {
+      numbers.resize(m_entities.pageCount());
+      for (uint32_t place = 0; place < numbers.size(); ++place) {
+        numbers[place] = m_entities.pageAt(place);
+      }
+    }
+
     // What the entities of the world are, see EntityAllocator::save.
     void saveEntities(internal::AllocatorState &state) const { m_entities.save(state); }
 

@@ -504,8 +504,15 @@ namespace sc::ecs::internal {
     // the ticks of the column or the masks say changed after that tick: the
     // column must have tracked changes since then.
     // With view, the pages only point to the column, and nothing is copied.
+    // Buffers of pages it no longer has go to spare, and buffers it needs come
+    // from there first.
     virtual size_t copy(World &world, std::span<const uint32_t> numbers, std::vector<PageCopy> &pages,
-                        const uint32_t *since, bool view) const = 0;
+                        const uint32_t *since, bool view, std::vector<AlignedBytes> &spare) const = 0;
+    // How many pages of the numbers would need a buffer for their values.
+    [[nodiscard]] virtual size_t buffersMissing(World &world, std::span<const uint32_t> numbers,
+                                                const std::vector<PageCopy> &pages) const = 0;
+    // A buffer for the values of a page, with its memory fetched from the system.
+    [[nodiscard]] virtual AlignedBytes makeWarmBuffer() const = 0;
     // Whether the copy is what the column holds, every component of it.
     [[nodiscard]] virtual bool matches(World &world, std::span<const uint32_t> numbers,
                                        const std::vector<PageCopy> &pages) const = 0;
@@ -565,13 +572,13 @@ namespace sc::ecs::internal {
     [[nodiscard]] ColumnBase *column(World &world) const override { return &world.column<T>(); }
 
     size_t copy(World &world, std::span<const uint32_t> numbers, std::vector<PageCopy> &pages,
-                [[maybe_unused]] const uint32_t *since, [[maybe_unused]] bool view) const override {
+                [[maybe_unused]] const uint32_t *since, [[maybe_unused]] bool view,
+                std::vector<AlignedBytes> &spare) const override {
       const Column &column = world.column<T>();
       std::vector<PageCopy> last = std::exchange(pages, {});
       // Those of pages that are gone go on with another page if need be:
       // fetching the memory again costs more than the copy (100 MB, one
       // thread: 44 ms into new small pages, 6.4 ms into used ones).
-      std::vector<AlignedBytes> spare;
       for (PageCopy &page: last) {
         if (page.values != nullptr && !column.page(page.number)) {
           spare.push_back(std::move(page.values));
@@ -626,6 +633,36 @@ namespace sc::ecs::internal {
         pages.push_back(std::move(page));
       }
       return copied;
+    }
+
+    [[nodiscard]] size_t buffersMissing(World &world, std::span<const uint32_t> numbers,
+                                        const std::vector<PageCopy> &pages) const override {
+      if constexpr (Column::HAS_VALUE && std::is_trivially_copyable_v<T>) {
+        if (!copyValues) {
+          return 0;
+        }
+        const Column &column = world.column<T>();
+        size_t missing = 0;
+        for (const uint32_t number: numbers) {
+          if (column.page(number)) {
+            const auto found = std::ranges::lower_bound(pages, number, {}, &PageCopy::number);
+            missing += found == pages.end() || found->number != number || found->values == nullptr ? 1 : 0;
+          }
+        }
+        return missing;
+      } else {
+        return 0;
+      }
+    }
+
+    [[nodiscard]] AlignedBytes makeWarmBuffer() const override {
+      AlignedBytes buffer{static_cast<std::byte *>(::operator new(PAGE_VALUE_BYTES, ALIGNMENT)),
+                          AlignedDelete{ALIGNMENT}};
+      for (size_t at = 0; at < PAGE_VALUE_BYTES; at += memory::OS_PAGE_SIZE) {
+        // Volatile: nothing reads it, and the write is what this is for.
+        *static_cast<volatile std::byte *>(buffer.get() + at) = std::byte{0};
+      }
+      return buffer;
     }
 
     [[nodiscard]] bool matches(World &world, std::span<const uint32_t> numbers,
@@ -1449,6 +1486,90 @@ namespace sc::ecs {
       return WriteJob{*this, std::move(path)};
     }
 
+    // Fetches on the background lane the memory the next snapshot would have to
+    // fetch, so that it only copies: for a save at a time set in the running game,
+    // where what blocks is to be as little as possible. Call it a little ahead:
+    // the first snapshot of 1M entities (80 MB) took 33 to 35 ms without it and 7
+    // with it, and this call blocks for 0.03 ms, to look up what the world has.
+    //
+    // Counts as a write on its way, see writeJob: snapshot says false until it is
+    // done, and it throws as write if one is on its way. Pages made after this call
+    // fetch their memory in the snapshot, as without it. What it fetches stays with
+    // the saver until release, like the copy. Not the sizes of custom components and
+    // blocks, which are known only once they are written.
+    class WarmJob {
+    public:
+      WarmJob(WarmJob &&other) noexcept :
+          m_saver(std::exchange(other.m_saver, nullptr)), m_counts(std::move(other.m_counts)), m_pages(other.m_pages) {}
+      WarmJob(const WarmJob &) = delete;
+      WarmJob &operator=(const WarmJob &) = delete;
+      WarmJob &operator=(WarmJob &&) = delete;
+      ~WarmJob() { finish(); }
+
+      void operator()() {
+        const Finish finished{*this};
+        m_saver->fetch(m_counts, m_pages);
+      }
+
+    private:
+      friend class WorldSaver;
+
+      struct Finish {
+        WarmJob &job;
+        explicit Finish(WarmJob &to) noexcept : job(to) {}
+        Finish(const Finish &) = delete;
+        Finish &operator=(const Finish &) = delete;
+        ~Finish() { job.finish(); }
+      };
+
+      WarmJob(WorldSaver &saver, std::vector<size_t> counts, size_t pages) noexcept :
+          m_saver(&saver), m_counts(std::move(counts)), m_pages(pages) {}
+
+      void finish() noexcept {
+        if (m_saver != nullptr) {
+          std::exchange(m_saver, nullptr)->endWriting();
+        }
+      }
+
+      WorldSaver *m_saver;
+      std::vector<size_t> m_counts;
+      size_t m_pages;
+    };
+
+    [[nodiscard]] WarmJob warmJob(World &world) {
+      startWriting();
+      try {
+        std::vector<uint32_t> numbers;
+        world.pageNumbers(numbers);
+        std::ranges::sort(numbers);
+        m_spare.resize(m_schema.m_entries.size());
+        m_copies.resize(m_schema.m_entries.size());
+        std::vector<size_t> counts(m_schema.m_entries.size(), 0);
+        for (size_t i = 0; i < counts.size(); ++i) {
+          const internal::SavedColumn &entry = *m_schema.m_entries[i];
+          if (entry.copyMask) {
+            const size_t missing = entry.buffersMissing(world, numbers, m_copies[i]);
+            counts[i] = missing > m_spare[i].size() ? missing - m_spare[i].size() : 0;
+          }
+        }
+        return WarmJob{*this, std::move(counts), numbers.size()};
+      } catch (...) {
+        endWriting();
+        throw;
+      }
+    }
+
+    [[nodiscard]] threading::BackgroundTask<void> warm(World &world) { return threading::spawn(warmJob(world)); }
+
+    // How many buffers for pages wait for a snapshot: what warm fetched.
+    [[nodiscard]] size_t warmPages() const noexcept {
+      size_t count = 0;
+      for (const std::vector<internal::AlignedBytes> &spare: m_spare) {
+        count += spare.size();
+      }
+      return count;
+    }
+
     // Whether write is on its way.
     [[nodiscard]] bool writing() const noexcept { return m_writing.load(std::memory_order_acquire); }
 
@@ -1535,6 +1656,7 @@ namespace sc::ecs {
     void release() noexcept {
       waitUntilWritten();
       m_copies.clear();
+      m_spare.clear();
       m_ready = false;
       m_prepared = false;
       m_copied = false;
@@ -1605,6 +1727,23 @@ namespace sc::ecs {
       uint64_t hash = 0;
     };
 
+    // On the lane, with nothing else using these but the job that called it.
+    void fetch(std::span<const size_t> counts, size_t pages) {
+      for (size_t i = 0; i < counts.size(); ++i) {
+        for (size_t made = 0; made < counts[i]; ++made) {
+          m_spare[i].push_back(m_schema.m_entries[i]->makeWarmBuffer());
+        }
+      }
+      // Sized as save will size them: it then has nothing left to fetch.
+      if (m_state.pages.size() < pages) {
+        m_state.pages.resize(pages);
+        m_state.owners.resize(pages);
+        m_state.generations.resize(pages * PAGE_SIZE);
+        m_places.resize(pages);
+        m_numbers.resize(pages);
+      }
+    }
+
     void startWriting() {
       if (m_writing.exchange(true, std::memory_order_acq_rel)) {
         throw std::logic_error("sc::ecs: a save is written already");
@@ -1649,12 +1788,14 @@ namespace sc::ecs {
       m_copied = false;
       prepareNumbers();
       m_copies.resize(m_schema.m_entries.size());
+      m_spare.resize(m_copies.size());
       m_tracked.resize(m_copies.size(), false);
       m_copiedBytes = 0;
       for (size_t i = 0; i < m_copies.size(); ++i) {
         const internal::SavedColumn &entry = *m_schema.m_entries[i];
         if (entry.copyMask) {
-          m_copiedBytes += entry.copy(world, m_numbers, m_copies[i], goesOn && m_tracked[i] ? &m_since : nullptr, view);
+          m_copiedBytes += entry.copy(world, m_numbers, m_copies[i], goesOn && m_tracked[i] ? &m_since : nullptr, view,
+                                     m_spare[i]);
         } else {
           m_copies[i].clear();
         }
@@ -2228,6 +2369,9 @@ namespace sc::ecs {
     internal::AllocatorState m_state;
     // Of every entry of the schema, by page number.
     std::vector<std::vector<internal::PageCopy>> m_copies;
+    // Of every entry of the schema, buffers no page uses right now: of warm, or of
+    // pages that went.
+    std::vector<std::vector<internal::AlignedBytes>> m_spare;
     // Of every global value of the schema.
     std::vector<GlobalCopy> m_globalCopies;
     // Of every block of the schema, what its write function wrote.

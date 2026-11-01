@@ -3386,3 +3386,82 @@ TEST_CASE("readSaveBlock of a path passes over a longer header", "[ecs][save]") 
   CHECK_FALSE(*found);
 }
 
+TEST_CASE("warm fetches the memory of the next snapshot", "[ecs][save]") {
+  sc::threading::init();
+  const SaveSchema schema = basicSchema();
+  World world;
+  trackAll(world);
+  const std::vector<Entity> living = fillWorld(world);
+  WorldSaver saver{schema, sc::io::defaultCodec()};
+
+  SECTION("which takes it and writes the same save") {
+    saver.warm(world).get();
+    CHECK_FALSE(saver.writing());
+    const size_t warmed = saver.warmPages();
+    CHECK(warmed != 0);
+    REQUIRE(saver.snapshot(world));
+    CHECK(saver.warmPages() == 0);
+    CHECK(saver.copyMatches(world));
+    CHECK(written(saver) == fullImage(world, schema));
+  }
+  SECTION("only for pages the copy has no buffer for") {
+    REQUIRE(saver.snapshot(world));
+    saver.warm(world).get();
+    CHECK(saver.warmPages() == 0);
+    // More pages, of which only the new ones need one.
+    for (uint32_t i = 0; i < 3 * PAGE_SIZE; ++i) {
+      world.emplace<Position>(world.create(), 1.0f, 1.0f);
+    }
+    saver.warm(world).get();
+    const size_t warmed = saver.warmPages();
+    CHECK(warmed != 0);
+    saver.warm(world).get();
+    CHECK(saver.warmPages() == warmed);
+    REQUIRE(saver.snapshot(world, SaveCopy::Changed));
+    CHECK(saver.warmPages() == 0);
+    CHECK(written(saver) == fullImage(world, schema));
+  }
+  SECTION("counts as a write on its way from the call on") {
+    auto job = saver.warmJob(world);
+    CHECK(saver.writing());
+    CHECK_FALSE(saver.snapshot(world));
+    CHECK_THROWS_AS(static_cast<void>(saver.warmJob(world)), std::logic_error);
+    job();
+    CHECK_FALSE(saver.writing());
+    CHECK(saver.snapshot(world));
+  }
+  SECTION("gone without having run") {
+    { auto job = saver.warmJob(world); }
+    CHECK_FALSE(saver.writing());
+    CHECK(saver.warmPages() == 0);
+    CHECK(saver.snapshot(world));
+  }
+  SECTION("the game goes on meanwhile, and pages made since fetch their own") {
+    auto task = saver.warm(world);
+    for (uint32_t i = 0; i < 2 * PAGE_SIZE; ++i) {
+      world.emplace<Position>(world.create(), 2.0f, 2.0f);
+    }
+    world.get<Position>(living[0]).x = 77.0f;
+    task.get();
+    REQUIRE(saver.snapshot(world));
+    CHECK(saver.copyMatches(world));
+    CHECK(written(saver) == fullImage(world, schema));
+  }
+  SECTION("release gives it back, after waiting for it") {
+    auto task = saver.warm(world);
+    saver.release();
+    CHECK(saver.warmPages() == 0);
+    task.get();
+    REQUIRE(saver.snapshot(world));
+    CHECK(written(saver) == fullImage(world, schema));
+  }
+  SECTION("pages left over stay for the next ones") {
+    saver.warm(world).get();
+    const size_t warmed = saver.warmPages();
+    REQUIRE(saver.snapshot(world));
+    world.destroy(std::span<const Entity>{living});
+    REQUIRE(saver.snapshot(world));
+    CHECK(saver.warmPages() <= warmed);
+    CHECK(written(saver) == fullImage(world, schema));
+  }
+}
