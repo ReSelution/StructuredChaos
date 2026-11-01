@@ -1683,6 +1683,18 @@ TEST_CASE("a component saved as bytes migrates from older layouts", "[ecs][save]
     now.bytes<NewPosition>("test/position", 3).migrate<Health>(1, [](const Health &) { return NewPosition{}; });
     CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
   }
+  SECTION("to a component without members") {
+    SaveSchema now;
+    int calls = 0;
+    now.bytes<Marked>("test/position", 3).migrate<OldPosition>(1, [&](const OldPosition &) {
+      ++calls;
+      return Marked{};
+    });
+    // On several threads at once otherwise.
+    REQUIRE(loadWorld(to, now, image, sc::io::builtInCodecs(), 0).has_value());
+    CHECK(calls == static_cast<int>(count));
+    CHECK(to.contains<Marked>(entities[0]));
+  }
   SECTION("a function that throws is damage, with nothing left behind") {
     SaveSchema now;
     now.bytes<NewPosition>("test/position", 3).migrate<OldPosition>(1, [](const OldPosition &) -> NewPosition {

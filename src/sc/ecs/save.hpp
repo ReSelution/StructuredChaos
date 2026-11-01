@@ -736,6 +736,7 @@ namespace sc::ecs {
       template<typename Function>
       Rules &skipIf(Function function) {
         static_assert(std::is_invocable_r_v<bool, Function &, Entity, const T &>);
+        static_assert(internal::Column<T>::HAS_VALUE, "sc::ecs: skipIf looks at a component with members");
         if (m_entry.custom) {
           throw std::logic_error("sc::ecs: skipIf looks at a copy of the bytes, which a custom component has not");
         }
@@ -748,6 +749,7 @@ namespace sc::ecs {
       template<typename Function>
       Rules &skipIfGone(Function function) {
         static_assert(std::is_invocable_r_v<Entity, Function &, const T &>);
+        static_assert(internal::Column<T>::HAS_VALUE, "sc::ecs: skipIfGone looks at a component with members");
         if (m_entry.custom) {
           throw std::logic_error("sc::ecs: skipIfGone looks at a copy of the bytes, which a custom component has not");
         }
@@ -770,12 +772,8 @@ namespace sc::ecs {
       // A save of the given older version holds Old instead, of which the
       // function makes T when it is loaded: T(const Old &). One for every
       // version that is still to be read. Whatever it throws but std::bad_alloc
-      // counts as damage. It may run on several threads at once.
-      //
-      // TODO: for a T without members the function is called with a null place
-      // to make T at (UBSan: "constructor call on null pointer"); it should not
-      // construct there. skipIf and skipIfGone bind a null reference for such a
-      // T as well (read off the code), skipEntitiesIf has a static_assert for it.
+      // counts as damage. It may run on several threads at once. For a T that
+      // has lost its members it still runs, and may say that the save is damaged.
       template<typename Old, typename Function>
       Rules &migrate(uint32_t from, Function function) {
         static_assert(std::is_trivially_copyable_v<Old> && std::is_default_constructible_v<Old>,
@@ -791,7 +789,12 @@ namespace sc::ecs {
              .convert = [function = std::move(function)](std::byte *to, const std::byte *bytes) mutable {
                Old old{};
                std::memcpy(static_cast<void *>(&old), bytes, sizeof(Old));
-               ::new (static_cast<void *>(to)) T(function(std::as_const(old)));
+               if constexpr (internal::Column<T>::HAS_VALUE) {
+                 ::new (static_cast<void *>(to)) T(function(std::as_const(old)));
+               } else {
+                 // Such a column has no place to make it at.
+                 static_cast<void>(function(std::as_const(old)));
+               }
              }});
         return *this;
       }
@@ -1128,7 +1131,8 @@ namespace sc::ecs {
     // The write counts as on its way from this call on, not only once it runs:
     // a snapshot on the game's thread could otherwise meet its start on the lane.
     // Until the job has run or is gone, snapshot says false and whatever waits
-    // for the write waits, also the destructor of the saver. Throws as write.
+    // for the write waits, also the destructor of the saver and release: on the
+    // thread that holds a job which never runs, that is for good. Throws as write.
     class WriteJob {
     public:
       WriteJob(WriteJob &&other) noexcept :
@@ -1230,9 +1234,10 @@ namespace sc::ecs {
             packed.resize(raw != 0 ? std::max(raw, m_codec.maxPacked(raw)) : 0);
             packJob(job, raw, gathered, packed);
             const size_t at = tail.fetch_add(job.packed, std::memory_order_relaxed);
-            // TODO: packed is empty and its data null for a frame of a tag:
-            // UBSan reports this memcpy, also of size 0. Skip it then.
-            std::memcpy(out.data() + at, packed.data(), job.packed);
+            // A frame of a tag packs to nothing, and packed has no data then.
+            if (job.packed != 0) {
+              std::memcpy(out.data() + at, packed.data(), job.packed);
+            }
             job.offset = at;
           } catch (...) {
             const std::scoped_lock lock{failureMutex};
