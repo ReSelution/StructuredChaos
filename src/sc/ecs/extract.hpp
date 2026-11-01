@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <cstring>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -40,8 +42,8 @@ namespace sc::ecs {
   // for a target that has entities at the first one, or more pages than another
   // world it is then made to follow. One Extractor per target. World::alive gives
   // what the other world had at the extract. Reading is what it is for. Components
-  // it writes itself of the kinds named are overwritten without a word or not,
-  // depending on what changed in the world it follows.
+  // it writes itself of the kinds named are overwritten or not, depending on what
+  // changed in the world it follows; see below for what a debug build says to that.
   //
   // Other components of its own are its own to keep, on the entities it knows from
   // there, as resources or what belongs to the GPU: they go when their entity is
@@ -61,7 +63,10 @@ namespace sc::ecs {
   // (World::trackChanges, since before the last extract) only the words that changed
   // are copied, with the same limits as SaveCopy::Changed: a write through a
   // reference kept from before an extract is not seen, and a loop that takes a
-  // component to write marks all it goes through.
+  // component to write marks all it goes through. A debug build compares such a
+  // column with what it follows after the copying, and throws std::logic_error if
+  // they differ: such a write, or one in the target, also of an onAdd hook. The next
+  // extract then copies all of it.
   template<typename... Components>
   class Extractor {
     static_assert(sizeof...(Components) != 0);
@@ -162,6 +167,14 @@ namespace sc::ecs {
         copied.fetch_add(bytes, std::memory_order_relaxed);
       });
       m_copiedBytes = copied.load(std::memory_order_relaxed);
+#ifndef NDEBUG
+      [&]<size_t... Is>(std::index_sequence<Is...>) {
+        (..., (since[Is] != nullptr && !allSame(std::get<Is>(sources), std::get<Is>(targets), numbers)
+                   ? throw std::logic_error("sc::ecs: a write the ticks do not show, through a reference kept since an "
+                                            "extract, or one in the target of an Extractor?")
+                   : void()));
+      }(std::index_sequence_for<Components...>{});
+#endif
       [&]<size_t... Is>(std::index_sequence<Is...>) {
         ((m_tracked[Is] = std::get<Is>(sources).tracksChanges()), ...);
       }(std::index_sequence_for<Components...>{});
@@ -279,6 +292,39 @@ namespace sc::ecs {
         }());
       }(std::index_sequence_for<Components...>{});
     }
+
+#ifndef NDEBUG
+    // Whether every component of the column is what the other one has.
+    template<typename Column>
+    [[nodiscard]] static bool allSame(const Column &from, const Column &to, const std::vector<uint32_t> &numbers) {
+      for (const uint32_t number: numbers) {
+        const auto source = from.page(number);
+        const auto target = to.page(number);
+        if (!source || !target) {
+          if (static_cast<bool>(source) != static_cast<bool>(target)) {
+            return false;
+          }
+          continue;
+        }
+        for (uint32_t word = 0; word < internal::PAGE_WORDS; ++word) {
+          const uint64_t mask = source.mask[word].load(std::memory_order_relaxed);
+          if (mask != target.mask[word].load(std::memory_order_relaxed)) {
+            return false;
+          }
+          if constexpr (Column::HAS_VALUE) {
+            for (uint64_t bits = mask; bits != 0; bits &= bits - 1) {
+              const size_t slot = (size_t{word} * 64) + static_cast<size_t>(std::countr_zero(bits));
+              if (std::memcmp(static_cast<const void *>(source.values + slot),
+                              static_cast<const void *>(target.values + slot), sizeof(*source.values)) != 0) {
+                return false;
+              }
+            }
+          }
+        }
+      }
+      return true;
+    }
+#endif
 
     // changedWords compares up to 2^31 ticks apart: half of that, as a save does.
     static constexpr uint32_t MAX_TICKS_APART = uint32_t{1} << 30;

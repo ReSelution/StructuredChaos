@@ -386,6 +386,58 @@ TEST_CASE("a hook of a target may give its entity a component of its own", "[ecs
   CHECK(all);
 }
 
+TEST_CASE("a write the ticks do not show is found in a debug build", "[ecs][extract]") {
+  sc::threading::init();
+  World from;
+  from.trackChanges<Position>();
+  const std::vector<Entity> entities = fill(from, 10);
+  World to;
+  Extractor<Position> extractor{to};
+  extractor.extract(from);
+  extractor.extract(from);
+
+  SECTION("through a reference kept from before an extract") {
+    auto &kept = from.get<Position>(entities[3]);
+    extractor.extract(from);
+    kept.x = 99.0f;
+#ifndef NDEBUG
+    CHECK_THROWS_AS(extractor.extract(from), std::logic_error);
+    // The next one copies all of it.
+    extractor.extract(from);
+    CHECK(std::as_const(to).get<Position>(entities[3]).x == 99.0f);
+#else
+    extractor.extract(from);
+    CHECK(std::as_const(to).get<Position>(entities[3]).x != 99.0f);
+#endif
+  }
+  SECTION("in the target") {
+    to.get<Position>(entities[3]).x = 99.0f;
+#ifndef NDEBUG
+    CHECK_THROWS_AS(extractor.extract(from), std::logic_error);
+#else
+    extractor.extract(from);
+    CHECK(std::as_const(to).get<Position>(entities[3]).x == 99.0f);
+#endif
+  }
+  SECTION("not for what the ticks show") {
+    from.get<Position>(entities[3]).x = 99.0f;
+    extractor.extract(from);
+    CHECK(std::as_const(to).get<Position>(entities[3]).x == 99.0f);
+  }
+}
+
+TEST_CASE("a column that does not track is not compared, it is copied", "[ecs][extract]") {
+  sc::threading::init();
+  World from;
+  const std::vector<Entity> entities = fill(from, 10);
+  World to;
+  Extractor<Position> extractor{to};
+  extractor.extract(from);
+  to.get<Position>(entities[3]).x = 99.0f;
+  extractor.extract(from);
+  CHECK(std::as_const(to).get<Position>(entities[3]).x == 3.0f);
+}
+
 TEST_CASE("warm fetches the memory of the next extract", "[ecs][extract]") {
   sc::threading::init();
   World from;
