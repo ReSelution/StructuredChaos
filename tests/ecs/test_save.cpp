@@ -884,6 +884,10 @@ namespace {
     uint64_t setCount = 0;
     std::vector<std::byte> sets;
     uint32_t kind = sc::ecs::internal::KIND_BYTES;
+    uint32_t leftOutSection = 0;
+    uint32_t twiceSection = 0;
+    // Sections of a later build: the id, and its flags 16 bits up.
+    std::vector<uint32_t> laterSections;
     std::vector<std::byte> headerExtra;
     uint64_t askedHeaderBytes = 0;
     uint64_t headerFlags = 0;
@@ -897,42 +901,74 @@ namespace {
       forged.askedHeaderBytes = askedHeaderBytes;
       forged.headerFlags = headerFlags;
       forged.frames.resize(sizeof(Health) * PAGE_SIZE, fill);
-      sc::ecs::internal::MetaWriter writer{forged.meta};
-      writer.put<uint64_t>(pageCountAsked);
-      writer.put<uint64_t>(1);
-      writer.put<uint32_t>(0);
-      writer.put<uint16_t>(0);
-      const std::vector<uint32_t> generations(PAGE_SIZE, 0);
-      writer.putAll<uint32_t>(generations);
-      writer.put<uint32_t>(0);
-      writer.put<uint32_t>(1);
-      writer.put<uint64_t>(free.size());
-      writer.putAll<uint32_t>(free);
-      const std::string name = "test/health";
-      writer.put<uint64_t>(1);
-      writer.put<uint64_t>(name.size());
-      writer.putBytes(std::as_bytes(std::span{name}));
-      writer.put<uint32_t>(1);
-      writer.put<uint32_t>(kind);
-      writer.put<uint64_t>(valueBytes);
-      writer.put<uint64_t>(frameNumbers.size());
-      const uint64_t hash = sc::ecs::internal::hashOf(
-          std::span{forged.frames}.first(std::min<size_t>(static_cast<size_t>(packed), forged.frames.size())));
-      for (const uint32_t number: frameNumbers) {
+      namespace internal = sc::ecs::internal;
+      internal::MetaWriter sections{forged.meta};
+      const auto section = [&](uint32_t id, auto &&body) {
+        if (id == leftOutSection) {
+          return;
+        }
+        std::vector<std::byte> bytes;
+        internal::MetaWriter writer{bytes};
+        body(writer);
+        for (int times = id == twiceSection ? 2 : 1; times != 0; --times) {
+          sections.put<uint32_t>(id);
+          sections.put<uint32_t>(internal::SECTION_REQUIRED);
+          sections.put<uint64_t>(bytes.size());
+          sections.putBytes(bytes);
+        }
+      };
+      section(internal::SECTION_ALLOCATOR, [&](internal::MetaWriter &writer) {
+        writer.put<uint64_t>(pageCountAsked);
+        writer.put<uint64_t>(1);
         writer.put<uint32_t>(0);
-        writer.put<uint32_t>(number);
-        writer.put<uint32_t>(codec);
-        writer.put<uint32_t>(flags);
-        writer.put<uint64_t>(offset + headerExtra.size());
-        writer.put<uint64_t>(packed);
-        writer.put<uint64_t>(raw);
-        writer.put<uint64_t>(hash);
-        writer.putAll<uint64_t>(mask);
+        writer.put<uint16_t>(0);
+        const std::vector<uint32_t> generations(PAGE_SIZE, 0);
+        writer.putAll<uint32_t>(generations);
+        writer.put<uint32_t>(0);
+        writer.put<uint32_t>(1);
+        writer.put<uint64_t>(free.size());
+        writer.putAll<uint32_t>(free);
+      });
+      section(internal::SECTION_TABLE, [&](internal::MetaWriter &writer) {
+        const std::string name = "test/health";
+        writer.put<uint64_t>(1);
+        writer.put<uint64_t>(name.size());
+        writer.putBytes(std::as_bytes(std::span{name}));
+        writer.put<uint32_t>(1);
+        writer.put<uint32_t>(kind);
+        writer.put<uint64_t>(valueBytes);
+        writer.put<uint64_t>(0);
+      });
+      section(internal::SECTION_FRAMES, [&](internal::MetaWriter &writer) {
+        writer.put<uint64_t>(frameNumbers.size());
+        const uint64_t hash = internal::hashOf(
+            std::span{forged.frames}.first(std::min<size_t>(static_cast<size_t>(packed), forged.frames.size())));
+        for (const uint32_t number: frameNumbers) {
+          writer.put<uint32_t>(0);
+          writer.put<uint32_t>(number);
+          writer.put<uint32_t>(codec);
+          writer.put<uint32_t>(flags);
+          writer.put<uint64_t>(offset + headerExtra.size());
+          writer.put<uint64_t>(packed);
+          writer.put<uint64_t>(raw);
+          writer.put<uint64_t>(hash);
+          writer.putAll<uint64_t>(mask);
+        }
+      });
+      section(internal::SECTION_GLOBALS, [&](internal::MetaWriter &writer) {
+        writer.put<uint64_t>(globalCount);
+        writer.putBytes(globals);
+      });
+      section(internal::SECTION_SETS, [&](internal::MetaWriter &writer) {
+        writer.put<uint64_t>(setCount);
+        writer.putBytes(sets);
+      });
+      for (const uint32_t id: laterSections) {
+        sections.put<uint32_t>(id & 0xffff);
+        sections.put<uint32_t>(id >> 16);
+        sections.put<uint64_t>(3);
+        sections.putBytes(std::as_bytes(std::span{"abc", 3}));
       }
-      writer.put<uint64_t>(globalCount);
-      writer.putBytes(globals);
-      writer.put<uint64_t>(setCount);
-      writer.putBytes(sets);
       return forged.image();
     }
   };
@@ -1031,6 +1067,71 @@ TEST_CASE("bytes in a save made on purpose are refused by a custom component", "
   World other;
   forged.raw -= sizeof(Health);
   CHECK(loadWorld(other, schema, forged.image()).error() == LoadError::Damaged);
+}
+
+TEST_CASE("sections of the meta block", "[ecs][save]") {
+  sc::threading::init();
+  namespace internal = sc::ecs::internal;
+  SaveSchema schema;
+  schema.bytes<Health>("test/health", 1);
+  ForgedSave forged;
+  World to;
+  SECTION("one this build does not know is passed over") {
+    forged.laterSections = {99};
+    CHECK(loadWorld(to, schema, forged.image()).has_value());
+  }
+  SECTION("unless it is required") {
+    forged.laterSections = {99 | (internal::SECTION_REQUIRED << 16)};
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::WrongFormat);
+  }
+  SECTION("globals and sets may be missing") {
+    forged.leftOutSection = GENERATE(internal::SECTION_GLOBALS, internal::SECTION_SETS);
+    CHECK(loadWorld(to, schema, forged.image()).has_value());
+  }
+  SECTION("the others not") {
+    forged.leftOutSection =
+        GENERATE(internal::SECTION_ALLOCATOR, internal::SECTION_TABLE, internal::SECTION_FRAMES);
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
+  }
+  SECTION("none twice") {
+    forged.twiceSection = GENERATE(internal::SECTION_ALLOCATOR, internal::SECTION_TABLE, internal::SECTION_FRAMES,
+                                   internal::SECTION_GLOBALS, internal::SECTION_SETS);
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
+  }
+  SECTION("bytes over at the end of one") {
+    forged.globals.resize(1);
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
+  }
+}
+
+TEST_CASE("flags in a header this build does not know", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Health>("test/health", 1);
+  ForgedSave forged;
+  World to;
+  SECTION("a save of today has none") {
+    World from;
+    sc::ecs::internal::SaveHeader header{};
+    const std::vector<std::byte> image = save(from, schema);
+    std::memcpy(&header, image.data(), sizeof(header));
+    CHECK(header.flags == 0);
+  }
+  SECTION("an upper one is passed over") {
+    forged.headerFlags = uint64_t{1} << 40;
+    CHECK(loadWorld(to, schema, forged.image()).has_value());
+  }
+  SECTION("a lower one is refused, by readSaveBlock as well") {
+    forged.headerFlags = 1;
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::WrongFormat);
+    const auto found = sc::ecs::readSaveBlock(forged.image(), "test/none", [](sc::ecs::SaveReader &) {});
+    CHECK(found.error() == LoadError::WrongFormat);
+  }
+  SECTION("they are under the checksum") {
+    std::vector<std::byte> image = forged.image();
+    image[offsetof(sc::ecs::internal::SaveHeader, flags)] ^= std::byte{1};
+    CHECK(loadWorld(to, schema, image).error() == LoadError::Damaged);
+  }
 }
 
 TEST_CASE("a header longer than this build knows is passed over", "[ecs][save]") {
@@ -2826,5 +2927,87 @@ TEST_CASE("a schema refuses a block twice", "[ecs][save]") {
   CHECK_THROWS_AS(schema.block("test/position", 1, write), std::logic_error);
   CHECK_THROWS_AS(schema.block("", 1, write), std::logic_error);
   CHECK_THROWS_AS(schema.bytes<Health>("test/block", 1), std::logic_error);
+}
+
+namespace {
+
+  struct LayoutBefore {
+    float x;
+    float y;
+  };
+  struct LayoutSwapped {
+    float y;
+    float x;
+  };
+  struct LayoutInt {
+    float x;
+    int32_t y;
+  };
+  struct LayoutPadded {
+    uint8_t small;
+    double large;
+    float tail[3];
+  };
+
+} // namespace
+
+TEST_CASE("a layout shows what the size cannot", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema before;
+  before.bytes<LayoutBefore>("test/layout", 1).layout(&LayoutBefore::x, &LayoutBefore::y);
+  World from;
+  from.emplace<LayoutBefore>(from.create(), 1.0f, 2.0f);
+  const std::vector<std::byte> image = save(from, before);
+  World to;
+
+  SECTION("the same loads") {
+    CHECK(loadWorld(to, before, image).has_value());
+  }
+  SECTION("members that changed places") {
+    SaveSchema now;
+    now.bytes<LayoutSwapped>("test/layout", 1).layout(&LayoutSwapped::x, &LayoutSwapped::y);
+    const auto loaded = loadWorld(to, now, image);
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().name == "test/layout");
+  }
+  SECTION("a member of another kind") {
+    SaveSchema now;
+    now.bytes<LayoutInt>("test/layout", 1).layout(&LayoutInt::x, &LayoutInt::y);
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("not checked without one on either side") {
+    SaveSchema now;
+    now.bytes<LayoutSwapped>("test/layout", 1);
+    CHECK(loadWorld(to, now, image).has_value());
+  }
+  SECTION("a new version goes through migrate as ever") {
+    SaveSchema now;
+    now.bytes<LayoutSwapped>("test/layout", 2)
+        .layout(&LayoutSwapped::x, &LayoutSwapped::y)
+        .migrate<LayoutBefore>(1, [](const LayoutBefore &old) { return LayoutSwapped{.y = old.y, .x = old.x}; });
+    REQUIRE(loadWorld(to, now, image).has_value());
+    bool same = false;
+    to.each<LayoutSwapped>([&](const LayoutSwapped &value) { same = value.x == 1.0f && value.y == 2.0f; });
+    CHECK(same);
+  }
+}
+
+TEST_CASE("a layout that leaves a member out is refused", "[ecs][save]") {
+  SaveSchema schema;
+  CHECK_NOTHROW(schema.bytes<LayoutPadded>("test/padded", 1)
+                    .layout(&LayoutPadded::small, &LayoutPadded::large, &LayoutPadded::tail));
+  SaveSchema gap;
+  CHECK_THROWS_AS(gap.bytes<LayoutPadded>("test/padded", 1).layout(&LayoutPadded::small, &LayoutPadded::tail),
+                  std::logic_error);
+  SaveSchema end;
+  CHECK_THROWS_AS(end.bytes<LayoutPadded>("test/padded", 1).layout(&LayoutPadded::small, &LayoutPadded::large),
+                  std::logic_error);
+  SaveSchema first;
+  CHECK_THROWS_AS(first.bytes<LayoutBefore>("test/first", 1).layout(&LayoutBefore::y), std::logic_error);
+  SaveSchema custom;
+  auto rules = custom.custom<LayoutBefore>(
+      "test/custom", 1, [](const LayoutBefore &, sc::ecs::SaveWriter &) {},
+      [](sc::ecs::SaveReader &) { return LayoutBefore{}; });
+  CHECK_THROWS_AS(rules.layout(&LayoutBefore::x, &LayoutBefore::y), std::logic_error);
 }
 

@@ -270,6 +270,16 @@ namespace sc::ecs::internal {
 
   inline constexpr uint64_t SAVE_MAGIC = 0x3130564153435343; // "CSCSAV01" in memory
   inline constexpr uint32_t FORMAT_VERSION = 1;
+  // The meta block is a row of sections: id, flags, size, what it holds. One this
+  // build does not know is passed over, unless SECTION_REQUIRED says that the save
+  // cannot be loaded right without it: then it is LoadError::WrongFormat.
+  inline constexpr uint32_t SECTION_ALLOCATOR = 1;
+  inline constexpr uint32_t SECTION_TABLE = 2;
+  inline constexpr uint32_t SECTION_FRAMES = 3;
+  inline constexpr uint32_t SECTION_GLOBALS = 4;
+  inline constexpr uint32_t SECTION_SETS = 5;
+  inline constexpr uint32_t SECTION_REQUIRED = 1;
+  inline constexpr size_t SECTION_COUNT = 5;
   // What a save may hold apart from components at most: no state of an
   // allocator comes near it, and a larger number is damage.
   inline constexpr uint64_t MAX_META_BYTES = uint64_t{64} << 30;
@@ -526,6 +536,8 @@ namespace sc::ecs::internal {
     std::vector<GoneTest> goneTests;
     // Goes through SaveSchema::custom.
     bool custom = false;
+    // Of Rules::layout, 0 without.
+    uint64_t layoutHash = 0;
     std::vector<Migration> migrations;
   };
 
@@ -880,6 +892,49 @@ namespace sc::ecs {
         return *this;
       }
 
+      // Names every member of T, each by where it lies and what kind of number it
+      // is, for what the size cannot show: two members that changed places, a float
+      // that became an int, without a new version. A save of the same version with
+      // another layout is then LoadError::ComponentMismatch. Keep the order of the
+      // list; a save without it, and a schema without it, check nothing.
+      //
+      // Throws std::logic_error for a gap a member would fit in, so one forgotten
+      // here shows. That takes a member's alignment from its type: alignas on a
+      // member itself cannot be named here.
+      template<typename... Members>
+      Rules &layout(Members T::*...members) {
+        static_assert(sizeof...(Members) != 0);
+        if (m_entry.custom) {
+          throw std::logic_error("sc::ecs: a custom component reads its layout itself");
+        }
+        alignas(T) static const std::byte storage[sizeof(T)]{};
+        const auto *const object = reinterpret_cast<const T *>(storage);
+        std::vector<LayoutMember> list;
+        (list.push_back({.offset = uint64_t{reinterpret_cast<uintptr_t>(&(object->*members)) -
+                                           reinterpret_cast<uintptr_t>(storage)},
+                         .size = sizeof(Members),
+                         .alignment = alignof(Members),
+                         .kind = kindOf<std::remove_all_extents_t<Members>>()}),
+         ...);
+        std::vector<uint64_t> hashed{sizeof(T)};
+        for (const LayoutMember &member: list) {
+          hashed.insert(hashed.end(), {member.offset, member.size, member.kind});
+        }
+        std::ranges::sort(list, {}, &LayoutMember::offset);
+        uint64_t end = 0;
+        for (const LayoutMember &member: list) {
+          if (member.offset != ((end + member.alignment - 1) & ~(member.alignment - 1))) {
+            throw std::logic_error("sc::ecs: layout has a gap, is a member missing?");
+          }
+          end = member.offset + member.size;
+        }
+        if (sizeof(T) != ((end + alignof(T) - 1) & ~(uint64_t{alignof(T)} - 1))) {
+          throw std::logic_error("sc::ecs: layout ends early, is a member missing?");
+        }
+        m_entry.layoutHash = internal::hashOf(std::as_bytes(std::span{hashed}));
+        return *this;
+      }
+
       // A save of the given older version holds Old instead, of which the
       // function makes T when it is loaded: T(const Old &). One for every
       // version that is still to be read. Whatever it throws but std::bad_alloc
@@ -913,6 +968,29 @@ namespace sc::ecs {
     private:
       friend class SaveSchema;
       Rules(SaveSchema &schema, internal::SavedColumn &entry) : m_schema(schema), m_entry(entry) {}
+
+      struct LayoutMember {
+        uint64_t offset;
+        uint64_t size;
+        uint64_t alignment;
+        uint64_t kind;
+      };
+
+      // Part of what a save holds: these numbers stay.
+      template<typename Member>
+      [[nodiscard]] static constexpr uint64_t kindOf() noexcept {
+        if constexpr (std::is_same_v<Member, bool>) {
+          return 4;
+        } else if constexpr (std::is_floating_point_v<Member>) {
+          return 1;
+        } else if constexpr (std::is_integral_v<Member>) {
+          return std::is_signed_v<Member> ? 2 : 3;
+        } else if constexpr (std::is_enum_v<Member>) {
+          return 5;
+        } else {
+          return 0;
+        }
+      }
 
       SaveSchema &m_schema;
       internal::SavedColumn &m_entry;
@@ -1633,24 +1711,35 @@ namespace sc::ecs {
       std::vector<std::byte> meta;
       meta.reserve(metaBytesAtMost());
       internal::MetaWriter writer{meta};
-      writeAllocator(writer);
-      writeTable(writer);
-      writer.put<uint64_t>(jobs.size());
-      for (const FrameJob &job: jobs) {
-        writer.put<uint32_t>(m_fileIndex[job.entry]);
-        writer.put<uint32_t>(job.page->number);
-        writer.put<uint32_t>(job.codec);
-        writer.put<uint32_t>(job.full ? internal::FRAME_FULL : 0);
-        writer.put<uint64_t>(job.offset);
-        writer.put<uint64_t>(job.packed);
-        writer.put<uint64_t>(job.raw);
-        writer.put<uint64_t>(job.hash);
-        if (!job.full) {
-          writer.putAll<uint64_t>(job.page->saved);
+      const auto section = [&](uint32_t id, auto &&body) {
+        writer.put<uint32_t>(id);
+        writer.put<uint32_t>(internal::SECTION_REQUIRED);
+        const size_t sizeAt = meta.size();
+        writer.put<uint64_t>(0);
+        body();
+        const uint64_t size = meta.size() - sizeAt - sizeof(uint64_t);
+        std::memcpy(meta.data() + sizeAt, &size, sizeof(size));
+      };
+      section(internal::SECTION_ALLOCATOR, [&] { writeAllocator(writer); });
+      section(internal::SECTION_TABLE, [&] { writeTable(writer); });
+      section(internal::SECTION_FRAMES, [&] {
+        writer.put<uint64_t>(jobs.size());
+        for (const FrameJob &job: jobs) {
+          writer.put<uint32_t>(m_fileIndex[job.entry]);
+          writer.put<uint32_t>(job.page->number);
+          writer.put<uint32_t>(job.codec);
+          writer.put<uint32_t>(job.full ? internal::FRAME_FULL : 0);
+          writer.put<uint64_t>(job.offset);
+          writer.put<uint64_t>(job.packed);
+          writer.put<uint64_t>(job.raw);
+          writer.put<uint64_t>(job.hash);
+          if (!job.full) {
+            writer.putAll<uint64_t>(job.page->saved);
+          }
         }
-      }
-      writeGlobals(writer);
-      writeSets(writer);
+      });
+      section(internal::SECTION_GLOBALS, [&] { writeGlobals(writer); });
+      section(internal::SECTION_SETS, [&] { writeSets(writer); });
 
       const size_t metaOffset = at;
       size_t metaPacked = m_codec.pack(meta, out.subspan(at));
@@ -1867,7 +1956,8 @@ namespace sc::ecs {
 
     // Every number the meta block holds, for the room writeTo asks for.
     [[nodiscard]] size_t metaBytesAtMost() const {
-      size_t bytes = (2 * sizeof(uint64_t)) + (m_state.pages.size() * sizeof(uint32_t)) +
+      size_t bytes = (internal::SECTION_COUNT * ((2 * sizeof(uint32_t)) + sizeof(uint64_t))) + (2 * sizeof(uint64_t)) +
+                     (m_state.pages.size() * sizeof(uint32_t)) +
                      (m_state.owners.size() * sizeof(uint16_t)) + (m_state.generations.size() * sizeof(uint32_t));
       for (const AllocatorArea &area: m_state.areas) {
         bytes += (2 * sizeof(uint32_t)) + sizeof(uint64_t) + (area.free.size() * sizeof(uint32_t));
@@ -1876,7 +1966,7 @@ namespace sc::ecs {
       for (size_t i = 0; i < m_copies.size(); ++i) {
         const internal::SavedColumn &entry = *m_schema.m_entries[i];
         if (entry.saved) {
-          bytes += (sizeof(uint32_t) * 2) + (sizeof(uint64_t) * 2) + entry.name.size();
+          bytes += (sizeof(uint32_t) * 2) + (sizeof(uint64_t) * 3) + entry.name.size();
           bytes += m_copies[i].size() * (FRAME_BYTES + sizeof(internal::PageMask));
         }
       }
@@ -2013,6 +2103,7 @@ namespace sc::ecs {
         writer.put<uint32_t>(entry.version);
         writer.put<uint32_t>(entry.custom ? internal::KIND_CUSTOM : internal::KIND_BYTES);
         writer.put<uint64_t>(entry.valueBytes());
+        writer.put<uint64_t>(entry.layoutHash);
       }
     }
 
@@ -2334,7 +2425,32 @@ namespace sc::ecs {
       if (!metaCodec->unpack(metaBlock, metaBytes)) {
         return Failed{LoadError::Damaged};
       }
-      internal::MetaReader reader{metaBytes};
+      // Each once. Globals and sets may be missing from a later build's save.
+      std::array<std::optional<std::span<const std::byte>>, internal::SECTION_COUNT + 1> sections;
+      for (internal::MetaReader all{metaBytes}; !all.done();) {
+        uint32_t id = 0;
+        uint32_t sectionFlags = 0;
+        uint64_t sectionBytes = 0;
+        std::span<const std::byte> bytes;
+        if (!all.get(id) || !all.get(sectionFlags) || !all.get(sectionBytes) || !all.getBytes(bytes, sectionBytes)) {
+          return Failed{LoadError::Damaged};
+        }
+        if (id == 0 || id > internal::SECTION_COUNT) {
+          if ((sectionFlags & internal::SECTION_REQUIRED) != 0) {
+            return Failed{LoadError::WrongFormat};
+          }
+          continue;
+        }
+        if (sections[id]) {
+          return Failed{LoadError::Damaged};
+        }
+        sections[id] = bytes;
+      }
+      if (!sections[internal::SECTION_ALLOCATOR] || !sections[internal::SECTION_TABLE] ||
+          !sections[internal::SECTION_FRAMES]) {
+        return Failed{LoadError::Damaged};
+      }
+      internal::MetaReader reader{*sections[internal::SECTION_ALLOCATOR]};
 
       internal::AllocatorState state;
       uint64_t pageCount = 0;
@@ -2352,6 +2468,11 @@ namespace sc::ecs {
           return Failed{LoadError::Damaged};
         }
       }
+
+      if (!reader.done()) {
+        return Failed{LoadError::Damaged};
+      }
+      reader = internal::MetaReader{*sections[internal::SECTION_TABLE]};
 
       // What every component of the table is in this build; null for one that
       // is dropped.
@@ -2374,8 +2495,9 @@ namespace sc::ecs {
         uint32_t version = 0;
         uint32_t kind = 0;
         uint64_t valueBytes = 0;
+        uint64_t layoutHash = 0;
         if (!reader.get(nameSize) || !reader.getString(name, nameSize) || !reader.get(version) || !reader.get(kind) ||
-            !reader.get(valueBytes) || kind > internal::KIND_CUSTOM) {
+            !reader.get(valueBytes) || !reader.get(layoutHash) || kind > internal::KIND_CUSTOM) {
           return Failed{LoadError::Damaged};
         }
         const internal::SavedColumn *const entry = schema.findName(name);
@@ -2402,6 +2524,8 @@ namespace sc::ecs {
               return Failed{std::in_place, LoadError::ComponentMismatch, name};
             }
             migration = &*found;
+          } else if (entry->layoutHash != 0 && layoutHash != 0 && entry->layoutHash != layoutHash) {
+            return Failed{std::in_place, LoadError::ComponentMismatch, name};
           }
         }
         table.push_back({.entry = entry,
@@ -2453,6 +2577,11 @@ namespace sc::ecs {
         uint64_t hash;
         PageMask mask;
       };
+      if (!reader.done()) {
+        return Failed{LoadError::Damaged};
+      }
+      reader = internal::MetaReader{*sections[internal::SECTION_FRAMES]};
+
       uint64_t frameCount = 0;
       if (!reader.get(frameCount)) {
         return Failed{LoadError::Damaged};
@@ -2532,8 +2661,13 @@ namespace sc::ecs {
       }
 
       // Each once, or a value could be read twice.
+      if (!reader.done()) {
+        return Failed{LoadError::Damaged};
+      }
+      reader = internal::MetaReader{sections[internal::SECTION_GLOBALS].value_or(std::span<const std::byte>{})};
+
       uint64_t globalCount = 0;
-      if (!reader.get(globalCount)) {
+      if (sections[internal::SECTION_GLOBALS] && !reader.get(globalCount)) {
         return Failed{LoadError::Damaged};
       }
       std::vector<const internal::SavedGlobal *> globalsSeen;
@@ -2575,8 +2709,13 @@ namespace sc::ecs {
 
       // In an area of the state, each once: the areas the entities lie in, and
       // past the common one, which belongs to no set.
+      if (!reader.done()) {
+        return Failed{LoadError::Damaged};
+      }
+      reader = internal::MetaReader{sections[internal::SECTION_SETS].value_or(std::span<const std::byte>{})};
+
       uint64_t setCount = 0;
-      if (!reader.get(setCount)) {
+      if (sections[internal::SECTION_SETS] && !reader.get(setCount)) {
         return Failed{LoadError::Damaged};
       }
       std::vector<std::pair<size_t, uint32_t>> setAreas;
