@@ -486,6 +486,13 @@ namespace sc::ecs {
     // cache, or read from the file at its path and built, for owner 0.
     [[nodiscard]] ResourceHandle<T> bind(const Key &key) const { return bind(key, uint8_t{0}); }
 
+    // The key of a handle of this cache that has a resource: what brings it back
+    // in a later run, see putResource in save.hpp.
+    [[nodiscard]] const Key &keyOf(const ResourceHandle<T> &handle) const noexcept {
+      assert(handle);
+      return static_cast<const Entry *>(handle.m_entry)->key;
+    }
+
     // The same for the given owner. std::logic_error for a cache with
     // neither.
     [[nodiscard]] ResourceHandle<T> bind(const Key &key, uint8_t owner) const {

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -231,6 +232,63 @@ TEST_CASE("a schema refuses a set twice", "[ecs][save]") {
   CHECK_THROWS_AS(schema.set<Health>("test/position"), std::logic_error);
   CHECK_THROWS_AS(schema.set<Health>(""), std::logic_error);
   CHECK_THROWS_AS(schema.bytes<Health>("test/unit", 1), std::logic_error);
+}
+
+namespace {
+
+  struct Texture {
+    uint64_t key;
+  };
+  struct Material {
+    sc::ecs::ResourceHandle<Texture> texture;
+  };
+
+} // namespace
+
+TEST_CASE("a component with a resource saves its key", "[ecs][save]") {
+  sc::threading::init();
+  std::atomic<int> loads{0};
+  sc::ecs::ResourceCache<Texture> textures([&](sc::h64 key) {
+    loads.fetch_add(1, std::memory_order_relaxed);
+    return Texture{static_cast<uint64_t>(key)};
+  });
+  SaveSchema schema;
+  schema.custom<Material>(
+      "test/material", 1,
+      [&](const Material &material, sc::ecs::SaveWriter &writer) {
+        sc::ecs::putResource(writer, textures, material.texture);
+      },
+      [&](sc::ecs::SaveReader &reader) { return Material{sc::ecs::getResource(reader, textures)}; });
+  const sc::h64 key{1234};
+  World from;
+  const Entity first = from.create();
+  const Entity second = from.create();
+  const Entity empty = from.create();
+  from.emplace<Material>(first, textures.bind(key));
+  from.emplace<Material>(second, from.get<Material>(first).texture);
+  from.emplace<Material>(empty);
+  std::vector<std::byte> image = save(from, schema);
+
+  sc::ecs::ResourceCache<Texture> later([&](sc::h64 loaded) {
+    loads.fetch_add(100, std::memory_order_relaxed);
+    return Texture{static_cast<uint64_t>(loaded)};
+  });
+  SaveSchema schemaLater;
+  schemaLater.custom<Material>(
+      "test/material", 1,
+      [&](const Material &material, sc::ecs::SaveWriter &writer) {
+        sc::ecs::putResource(writer, later, material.texture);
+      },
+      [&](sc::ecs::SaveReader &reader) { return Material{sc::ecs::getResource(reader, later)}; });
+  World to;
+  REQUIRE(loadWorld(to, schemaLater, image).has_value());
+  const auto &loaded = std::as_const(to).get<Material>(first).texture;
+  loaded.wait();
+  CHECK(loaded->key == static_cast<uint64_t>(key));
+  // Bound twice in the save, loaded once, by the cache of the later run.
+  CHECK(loads.load() / 100 == 1);
+  CHECK(std::as_const(to).get<Material>(second).texture == loaded);
+  CHECK_FALSE(std::as_const(to).get<Material>(empty).texture);
 }
 
 TEST_CASE("a failure names the component", "[ecs][save]") {

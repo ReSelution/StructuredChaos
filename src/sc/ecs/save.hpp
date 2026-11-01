@@ -32,6 +32,7 @@
 #include "sc/threading/threading.hpp"
 
 #include "relation.hpp"
+#include "resource.hpp"
 #include "world.hpp"
 
 // Saved worlds. Nothing in a world ever moves, so an entity handle inside a
@@ -2337,6 +2338,38 @@ namespace sc::ecs {
       return Failed{LoadError::OutOfMemory};
     }
     return {};
+  }
+
+  // For the functions of SaveSchema::custom and global, of a component or value
+  // with a handle: writes what brings the resource back, its key, which must be
+  // trivially copyable, as h64 is. An empty handle stays empty.
+  //
+  //   schema.custom<Material>("game/material", 1,
+  //       [&](const Material &material, SaveWriter &writer) { putResource(writer, textures, material.texture); },
+  //       [&](SaveReader &reader) { return Material{getResource(reader, textures)}; });
+  //
+  // A key of a save is input from outside like everything else in it: the
+  // loader of the cache gets to see any key.
+  template<typename T, typename Key, typename Hash>
+  void putResource(SaveWriter &writer, const ResourceCache<T, Key, Hash> &cache, const ResourceHandle<T> &handle) {
+    static_assert(std::is_trivially_copyable_v<Key> && std::is_default_constructible_v<Key>,
+                  "sc::ecs: a key is saved as bytes");
+    writer.put<uint8_t>(handle ? 1 : 0);
+    if (handle) {
+      writer.put(cache.keyOf(handle));
+    }
+  }
+
+  // Binds the key putResource wrote: the resource loads on the background lane
+  // with the loader of the cache, and a system asks ready() as ever. Any thread
+  // may do this, as a read function may run on several.
+  template<typename T, typename Key, typename Hash>
+  [[nodiscard]] ResourceHandle<T> getResource(SaveReader &reader, const ResourceCache<T, Key, Hash> &cache) {
+    if (reader.get<uint8_t>() == 0) {
+      return {};
+    }
+    const Key key = reader.get<Key>();
+    return reader.failed() ? ResourceHandle<T>{} : cache.bind(key);
   }
 
   // Names both sides of relate<Kind> in the schema, as name/relation and
