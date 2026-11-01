@@ -1020,6 +1020,28 @@ namespace sc::ecs::internal {
       return copied;
     }
 
+    // Fetches the memory of a page that has none, for the components mirrorPage
+    // brings later, see Extractor::warm. The page stays without a component and,
+    // like one that kept its memory for a held bit, not among the spares: it keeps
+    // the memory until it had components and is emptied. Every OS_PAGE_SIZE is
+    // written, as a huge page may not be what the OS gave. No other thread may use
+    // the column here.
+    void warmPage(uint32_t number) {
+      Header &header = makeHeader(number);
+      if constexpr (HAS_VALUE) {
+        if (header.started.load(std::memory_order_relaxed)) {
+          return;
+        }
+        occupy(header, number, 0, 1);
+        header.count.fetch_sub(1, std::memory_order_seq_cst);
+        auto *const bytes = reinterpret_cast<std::byte *>(valuesOf(number));
+        for (size_t at = 0; at < PAGE_BYTES; at += memory::OS_PAGE_SIZE) {
+          // Volatile: nothing reads it, and the write is what this is for.
+          *reinterpret_cast<volatile std::byte *>(bytes + at) = std::byte{0};
+        }
+      }
+    }
+
     // m_hooks is what Edit looks at too, so that inlined into it, one look
     // decides both: with removeHooked here, adding and removing 100K
     // components on all threads through Edit took 127 instead of 108 µs.

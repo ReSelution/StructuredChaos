@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "sc/threading/threading.hpp"
@@ -66,13 +67,23 @@ namespace sc::ecs {
     static_assert(sizeof...(Components) != 0);
     static_assert((std::is_trivially_copyable_v<Components> && ...), "sc::ecs: a component is copied as bytes");
 
+    using PagesOfColumns = std::array<std::vector<uint32_t>, sizeof...(Components)>;
+
   public:
     // Keeps a reference to it.
     explicit Extractor(World &target) : m_target(target) {}
 
+    // A warm under way has to end first: it uses the target.
+    ~Extractor() { stopWarming(); }
+
+    Extractor(const Extractor &) = delete;
+    Extractor &operator=(const Extractor &) = delete;
+
     // Nothing may run on either world next to it. The copying runs on the calling
-    // thread and at most helpers threads of the pool, a page each.
+    // thread and at most helpers threads of the pool, a page each. A warm under way
+    // stops after the page it is at; what it has not fetched comes as it would have.
     void extract(World &from, size_t helpers = SIZE_MAX) {
+      stopWarming();
       // Before the first one it must have nothing, or its pages only look the same.
       const uint32_t pagesBefore = m_target.pageCount();
       if ((!m_everExtracted && pagesBefore != 0) || !m_target.mirrorPages(from)) {
@@ -161,10 +172,114 @@ namespace sc::ecs {
       m_everExtracted = true;
     }
 
+    // Runs on the background lane, as warm says: fetches the memory the next extract
+    // would otherwise fetch itself. Takes what pages there are now on this thread, so
+    // the world it follows may go on; the target may not be used until it is done, but
+    // for extract and the destructor, which stop it. Until the job has run or is gone,
+    // those two wait for it: on the thread that holds a job which never runs, for good.
+    //
+    //   tasks.spawn(extractor.warmJob(simulation), [](Commands commands) { ... });
+    class WarmJob {
+    public:
+      WarmJob(WarmJob &&other) noexcept :
+          m_extractor(std::exchange(other.m_extractor, nullptr)), m_generations(std::move(other.m_generations)),
+          m_values(std::move(other.m_values)) {}
+      WarmJob(const WarmJob &) = delete;
+      WarmJob &operator=(const WarmJob &) = delete;
+      WarmJob &operator=(WarmJob &&) = delete;
+      ~WarmJob() { finish(); }
+
+      void operator()() {
+        const Finish finished{*this};
+        m_extractor->fetch(m_generations, m_values);
+      }
+
+    private:
+      friend class Extractor;
+
+      struct Finish {
+        WarmJob &job;
+        explicit Finish(WarmJob &to) noexcept : job(to) {}
+        Finish(const Finish &) = delete;
+        Finish &operator=(const Finish &) = delete;
+        ~Finish() { job.finish(); }
+      };
+
+      WarmJob(Extractor &extractor, std::vector<uint32_t> generations, PagesOfColumns values) noexcept :
+          m_extractor(&extractor), m_generations(std::move(generations)), m_values(std::move(values)) {}
+
+      void finish() noexcept {
+        if (m_extractor != nullptr) {
+          std::exchange(m_extractor, nullptr)->endWarming();
+        }
+      }
+
+      Extractor *m_extractor;
+      std::vector<uint32_t> m_generations;
+      PagesOfColumns m_values;
+    };
+
+    [[nodiscard]] WarmJob warmJob(World &from) {
+      stopWarming();
+      std::vector<uint32_t> numbers;
+      from.pageNumbers(numbers);
+      PagesOfColumns values;
+      [&]<size_t... Is>(std::index_sequence<Is...>) {
+        (..., [&] {
+          const World::ColumnOf<Components> &source = from.template column<Components>();
+          for (const uint32_t number: numbers) {
+            if (source.page(number)) {
+              values[Is].push_back(number);
+            }
+          }
+          // Made here: only this thread may add a column.
+          static_cast<void>(m_target.template column<Components>());
+        }());
+      }(std::index_sequence_for<Components...>{});
+      m_stopWarming.store(false, std::memory_order_relaxed);
+      m_warming.store(true, std::memory_order_release);
+      return WarmJob{*this, std::move(numbers), std::move(values)};
+    }
+
+    [[nodiscard]] threading::BackgroundTask<void> warm(World &from) { return threading::spawn(warmJob(from)); }
+
     // How many bytes of components the last extract copied.
     [[nodiscard]] size_t copiedBytes() const noexcept { return m_copiedBytes; }
 
   private:
+    void stopWarming() noexcept {
+      m_stopWarming.store(true, std::memory_order_relaxed);
+      m_warming.wait(true, std::memory_order_acquire);
+    }
+
+    void endWarming() noexcept {
+      m_warming.store(false, std::memory_order_release);
+      m_warming.notify_all();
+    }
+
+    void fetch(const std::vector<uint32_t> &generations, const PagesOfColumns &values) {
+      const auto stopped = [&] { return m_stopWarming.load(std::memory_order_relaxed); };
+      for (const uint32_t number: generations) {
+        if (stopped()) {
+          return;
+        }
+        m_target.warmMirror(number);
+      }
+      [&]<size_t... Is>(std::index_sequence<Is...>) {
+        (..., [&] {
+          World::ColumnOf<Components> &column = m_target.template column<Components>();
+          // At once, not when the pages reach the size: that moves what they have.
+          column.expect(values[Is].size() * size_t{PAGE_SIZE});
+          for (const uint32_t number: values[Is]) {
+            if (stopped()) {
+              return;
+            }
+            column.warmPage(number);
+          }
+        }());
+      }(std::index_sequence_for<Components...>{});
+    }
+
     // changedWords compares up to 2^31 ticks apart: half of that, as a save does.
     static constexpr uint32_t MAX_TICKS_APART = uint32_t{1} << 30;
 
@@ -175,6 +290,8 @@ namespace sc::ecs {
     uint32_t m_since = 0;
     std::array<bool, sizeof...(Components)> m_tracked{};
     size_t m_copiedBytes = 0;
+    std::atomic<bool> m_warming{false};
+    std::atomic<bool> m_stopWarming{false};
   };
 
 } // namespace sc::ecs

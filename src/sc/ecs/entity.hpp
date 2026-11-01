@@ -784,6 +784,23 @@ namespace sc::ecs::internal {
       return true;
     }
 
+    // Fetches the memory of the generations of a page for mirrorPages, which does
+    // not take the page on here: an allocator that has it, or made it itself, stays
+    // as it is. Nothing else may run on the allocator next to it.
+    void warmMirror(uint32_t page) {
+      const std::scoped_lock lock{m_pageMutex};
+      if (owners()[page].load(std::memory_order_relaxed) != 0) {
+        return;
+      }
+      const uint32_t first = page << PAGE_BITS;
+      makeBlock(first);
+      auto *const bytes = reinterpret_cast<std::byte *>(generation(first));
+      for (size_t at = 0; at < PAGE_SIZE * sizeof(uint32_t); at += memory::OS_PAGE_SIZE) {
+        // Volatile: nothing reads the generations of a page not handed out.
+        *reinterpret_cast<volatile std::byte *>(bytes + at) = std::byte{0};
+      }
+    }
+
     // Other threads may do other pages.
     void mirrorGeneration(const EntityAllocator &from, uint32_t place) noexcept {
       const uint32_t first = order()[place] << PAGE_BITS;

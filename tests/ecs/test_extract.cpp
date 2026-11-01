@@ -385,3 +385,111 @@ TEST_CASE("a hook of a target may give its entity a component of its own", "[ecs
   }
   CHECK(all);
 }
+
+TEST_CASE("warm fetches the memory of the next extract", "[ecs][extract]") {
+  sc::threading::init();
+  World from;
+  const bool tracked = GENERATE(false, true);
+  if (tracked) {
+    from.trackChanges<Position>();
+    from.trackChanges<Velocity>();
+    from.trackChanges<Marked>();
+  }
+  std::vector<Entity> entities = fill(from);
+  World to;
+  All extractor{to};
+
+  SECTION("and takes on nothing else") {
+    extractor.warm(from).get();
+    CHECK(to.pageCount() == 0);
+    CHECK(to.alive() == 0);
+    CHECK(to.column<Position>().pages() == 4);
+    CHECK(to.column<Position>().spares() == 0);
+    size_t seen = 0;
+    to.each<Position>([&](const Position &) { ++seen; });
+    CHECK(seen == 0);
+    extractor.extract(from);
+    checkSame(from, to);
+    CHECK(to.alive() == from.alive());
+  }
+  SECTION("with hooks that run once") {
+    std::atomic<size_t> added{0};
+    to.onAdd<Position>([&](Entity, const Position &) { added.fetch_add(1, std::memory_order_relaxed); });
+    extractor.warm(from).get();
+    CHECK(added.load() == 0);
+    extractor.extract(from);
+    CHECK(added.load() == entities.size());
+  }
+  SECTION("of what came after the first one, without changing what is there") {
+    extractor.extract(from);
+    const std::vector<Entity> more = fill(from, 2 * PAGE_SIZE);
+    extractor.warm(from).get();
+    CHECK(to.valid(entities[0]));
+    // The first of them lies in a page the target has, where it looks valid all along.
+    CHECK_FALSE(to.valid(more.back()));
+    from.get<Position>(entities[0]).x = 55.0f;
+    extractor.extract(from);
+    CHECK(to.valid(more.back()));
+    CHECK(std::as_const(to).get<Position>(entities[0]).x == 55.0f);
+    checkSame(from, to);
+  }
+  SECTION("of pages gone again by the extract") {
+    extractor.warm(from).get();
+    from.destroy(std::span<const Entity>{entities});
+    extractor.extract(from);
+    size_t left = 0;
+    to.each<Position>([&](const Position &) { ++left; });
+    CHECK(left == 0);
+    entities = fill(from);
+    extractor.extract(from);
+    checkSame(from, to);
+  }
+  SECTION("twice") {
+    extractor.warm(from).get();
+    extractor.warm(from).get();
+    extractor.extract(from);
+    checkSame(from, to);
+  }
+  SECTION("a job that never runs holds nothing up once it is gone") {
+    { auto job = extractor.warmJob(from); }
+    extractor.extract(from);
+    checkSame(from, to);
+  }
+  SECTION("an extract does not wait for all of it") {
+    auto task = extractor.warm(from);
+    extractor.extract(from);
+    checkSame(from, to);
+    task.get();
+    extractor.extract(from);
+    checkSame(from, to);
+  }
+}
+
+TEST_CASE("the destructor waits for a warm", "[ecs][extract]") {
+  sc::threading::init();
+  World from;
+  fill(from);
+  World to;
+  auto task = [&] {
+    All extractor{to};
+    return extractor.warm(from);
+  }();
+  task.get();
+  CHECK(to.pageCount() == 0);
+}
+
+TEST_CASE("a target that makes entities and was warmed keeps them", "[ecs][extract]") {
+  sc::threading::init();
+  World from;
+  fill(from);
+  World to;
+  const Entity own = to.create();
+  Extractor<Position> extractor{to};
+  // Its own page in the same place keeps its generations.
+  to.destroy(own);
+  const Entity again = to.create();
+  extractor.warm(from).get();
+  CHECK(to.valid(again));
+  CHECK_FALSE(to.valid(own));
+  CHECK_THROWS_AS(extractor.extract(from), std::logic_error);
+}
