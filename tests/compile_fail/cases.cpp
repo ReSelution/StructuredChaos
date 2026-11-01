@@ -7,6 +7,7 @@
 #include <tuple>
 #include <vector>
 
+#include "sc/ecs/prefab.hpp"
 #include "sc/ecs/save.hpp"
 #include "sc/ecs/scheduler.hpp"
 #include "sc/io/codec.hpp"
@@ -240,6 +241,29 @@ namespace {
 // CASE inherited_write | Inherited only reads
 #ifdef CASE_inherited_write
     const Inherited<Now> inherited{*static_cast<World *>(nullptr)};
+#endif
+// CASE instantiate_related | name Relation in instantiate
+#ifdef CASE_instantiate_related
+    instantiate<Children>(*static_cast<World *>(nullptr), {}, {});
+#endif
+// CASE instantiate_const_entity | instantiate cannot change a const Entity
+#ifdef CASE_instantiate_const_entity
+    struct ConstHandle {
+      const Entity link;
+    };
+    instantiate<ConstHandle>(*static_cast<World *>(nullptr), {}, {});
+#endif
+// CASE instantiate_unseen_entity | warn: reflect sees only the size of this member
+#ifdef CASE_instantiate_unseen_entity
+    class Hidden {
+    public:
+      explicit Hidden(Entity entity) : m_link(entity) {}
+      [[nodiscard]] Entity link() const { return m_link; }
+
+    private:
+      Entity m_link;
+    };
+    instantiate<Hidden>(*static_cast<World *>(nullptr), {}, {});
 #endif
   }
 
