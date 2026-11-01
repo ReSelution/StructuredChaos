@@ -829,24 +829,34 @@ namespace {
   struct Forged {
     std::vector<std::byte> frames;
     std::vector<std::byte> meta;
+    // What a later build may have in its header behind the fields known here.
+    std::vector<std::byte> extra;
+    // Instead of the size the header has.
+    uint64_t askedHeaderBytes = 0;
 
     [[nodiscard]] std::vector<std::byte> image() const {
       using sc::ecs::internal::hashOf;
+      using sc::ecs::internal::HEADER_HASHED_FROM;
+      const uint64_t headerBytes = sizeof(sc::ecs::internal::SaveHeader) + extra.size();
       sc::ecs::internal::SaveHeader header{
           .magic = sc::ecs::internal::SAVE_MAGIC,
+          .headerHash = 0,
+          .headerBytes = askedHeaderBytes != 0 ? askedHeaderBytes : headerBytes,
           .format = sc::ecs::internal::FORMAT_VERSION,
           .metaCodec = sc::io::NONE_CODEC_ID,
           .indexBits = sc::ecs::INDEX_BITS,
           .pageBits = sc::ecs::PAGE_BITS,
-          .metaOffset = sizeof(header) + frames.size(),
+          .metaOffset = headerBytes + frames.size(),
           .metaPacked = meta.size(),
           .metaRaw = meta.size(),
           .metaHash = hashOf(meta),
-          .fileBytes = sizeof(header) + frames.size() + meta.size(),
-          .headerHash = 0,
+          .fileBytes = headerBytes + frames.size() + meta.size(),
       };
-      header.headerHash = hashOf(std::as_bytes(std::span{&header, 1}).first(sizeof(header) - sizeof(uint64_t)));
       std::vector<std::byte> out(sizeof(header));
+      std::memcpy(out.data(), &header, sizeof(header));
+      out.insert(out.end(), extra.begin(), extra.end());
+      const size_t hashed = std::min<size_t>(static_cast<size_t>(header.headerBytes), out.size());
+      header.headerHash = hashOf(std::span{out}.subspan(HEADER_HASHED_FROM, hashed - HEADER_HASHED_FROM));
       std::memcpy(out.data(), &header, sizeof(header));
       out.insert(out.end(), frames.begin(), frames.end());
       out.insert(out.end(), meta.begin(), meta.end());
@@ -870,12 +880,16 @@ namespace {
     uint64_t setCount = 0;
     std::vector<std::byte> sets;
     uint32_t kind = sc::ecs::internal::KIND_BYTES;
+    std::vector<std::byte> headerExtra;
+    uint64_t askedHeaderBytes = 0;
     std::byte fill{0};
     // Of a frame without FRAME_FULL.
     std::vector<uint64_t> mask;
 
     [[nodiscard]] std::vector<std::byte> image() const {
       Forged forged;
+      forged.extra = headerExtra;
+      forged.askedHeaderBytes = askedHeaderBytes;
       forged.frames.resize(sizeof(Health) * PAGE_SIZE, fill);
       sc::ecs::internal::MetaWriter writer{forged.meta};
       writer.put<uint64_t>(pageCountAsked);
@@ -903,7 +917,7 @@ namespace {
         writer.put<uint32_t>(number);
         writer.put<uint32_t>(codec);
         writer.put<uint32_t>(flags);
-        writer.put<uint64_t>(offset);
+        writer.put<uint64_t>(offset + headerExtra.size());
         writer.put<uint64_t>(packed);
         writer.put<uint64_t>(raw);
         writer.put<uint64_t>(hash);
@@ -1011,6 +1025,39 @@ TEST_CASE("bytes in a save made on purpose are refused by a custom component", "
   World other;
   forged.raw -= sizeof(Health);
   CHECK(loadWorld(other, schema, forged.image()).error() == LoadError::Damaged);
+}
+
+TEST_CASE("a header longer than this build knows is passed over", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.bytes<Health>("test/health", 1);
+  ForgedSave forged;
+  forged.headerExtra.assign(40, std::byte{0x5a});
+  const auto header = sizeof(sc::ecs::internal::SaveHeader);
+  World to;
+
+  SECTION("what follows it loads as ever") {
+    REQUIRE(loadWorld(to, schema, forged.image()).has_value());
+    CHECK(to.alive() == PAGE_SIZE);
+    CHECK(std::as_const(to).contains<Health>(sc::ecs::makeEntity(0, 0)));
+  }
+  SECTION("what it does not know is still under the checksum") {
+    std::vector<std::byte> image = forged.image();
+    image[header + 3] ^= std::byte{1};
+    CHECK(loadWorld(to, schema, image).error() == LoadError::Damaged);
+  }
+  SECTION("no frame lies in it") {
+    forged.offset -= 8;
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
+  }
+  SECTION("not shorter than the fields known here") {
+    forged.askedHeaderBytes = header - 8;
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
+  }
+  SECTION("not longer than the file") {
+    forged.askedHeaderBytes = uint64_t{1} << 40;
+    CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
+  }
 }
 
 TEST_CASE("sizes in a custom frame made on purpose are refused", "[ecs][save]") {

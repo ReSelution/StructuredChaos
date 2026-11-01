@@ -266,8 +266,16 @@ namespace sc::ecs::internal {
   // is damage.
   inline constexpr uint64_t MAX_CUSTOM_FRAME_BYTES = uint64_t{1} << 32;
 
+  // In front of everything else. A later build may make it longer, for what it
+  // wants to know before loading, without a new FORMAT_VERSION: what stands here
+  // stays at its place, the frames start at headerBytes, and whoever knows nothing
+  // of the rest passes over it. Its first three fields stay for good, whatever
+  // FORMAT_VERSION comes.
   struct SaveHeader {
     uint64_t magic;
+    // Of all from headerBytes up to the end of the header, known or not.
+    uint64_t headerHash;
+    uint64_t headerBytes;
     uint32_t format;
     uint32_t metaCodec;
     uint32_t indexBits;
@@ -277,10 +285,11 @@ namespace sc::ecs::internal {
     uint64_t metaRaw;
     uint64_t metaHash;
     uint64_t fileBytes;
-    // Of everything above.
-    uint64_t headerHash;
   };
-  static_assert(sizeof(SaveHeader) == 72 && std::has_unique_object_representations_v<SaveHeader>);
+  static_assert(sizeof(SaveHeader) == 80 && std::has_unique_object_representations_v<SaveHeader>);
+
+  // Where SaveHeader::headerHash starts counting.
+  inline constexpr size_t HEADER_HASHED_FROM = offsetof(SaveHeader, headerBytes);
 
   [[nodiscard]] inline uint64_t hashOf(std::span<const std::byte> bytes) noexcept {
     return sc::hash(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
@@ -1539,6 +1548,8 @@ namespace sc::ecs {
 
       internal::SaveHeader header{
           .magic = internal::SAVE_MAGIC,
+          .headerHash = 0,
+          .headerBytes = sizeof(internal::SaveHeader),
           .format = internal::FORMAT_VERSION,
           .metaCodec = metaCodec,
           .indexBits = INDEX_BITS,
@@ -1548,10 +1559,8 @@ namespace sc::ecs {
           .metaRaw = meta.size(),
           .metaHash = internal::hashOf(out.subspan(metaOffset, metaPacked)),
           .fileBytes = at,
-          .headerHash = 0,
       };
-      header.headerHash =
-          internal::hashOf(std::as_bytes(std::span{&header, 1}).first(sizeof(internal::SaveHeader) - sizeof(uint64_t)));
+      header.headerHash = internal::hashOf(std::as_bytes(std::span{&header, 1}).subspan(internal::HEADER_HASHED_FROM));
       std::memcpy(out.data(), &header, sizeof(header));
       return at;
     }
@@ -2001,13 +2010,16 @@ namespace sc::ecs {
     if (header.magic != internal::SAVE_MAGIC) {
       return Failed{LoadError::NotASave};
     }
-    if (internal::hashOf(image.first(sizeof(header) - sizeof(uint64_t))) != header.headerHash) {
+    if (header.headerBytes < sizeof(header) || header.headerBytes > image.size() ||
+        internal::hashOf(image.subspan(internal::HEADER_HASHED_FROM,
+                                       static_cast<size_t>(header.headerBytes) - internal::HEADER_HASHED_FROM)) !=
+            header.headerHash) {
       return Failed{LoadError::Damaged};
     }
     if (header.format != internal::FORMAT_VERSION || header.indexBits != INDEX_BITS || header.pageBits != PAGE_BITS) {
       return Failed{LoadError::WrongFormat};
     }
-    if (header.fileBytes != image.size() || header.metaOffset < sizeof(header) || header.metaOffset > image.size() ||
+    if (header.fileBytes != image.size() || header.metaOffset < header.headerBytes || header.metaOffset > image.size() ||
         header.metaPacked != image.size() - header.metaOffset || header.metaRaw > internal::MAX_META_BYTES) {
       return Failed{LoadError::Damaged};
     }
@@ -2191,7 +2203,7 @@ namespace sc::ecs {
           }
         }
         // Within what is there for frames, without an overflow on the way.
-        if (frame.offset < sizeof(header) || frame.offset > header.metaOffset ||
+        if (frame.offset < header.headerBytes || frame.offset > header.metaOffset ||
             frame.packed > header.metaOffset - frame.offset) {
           return Failed{LoadError::Damaged};
         }
