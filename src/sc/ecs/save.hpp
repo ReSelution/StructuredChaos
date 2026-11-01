@@ -1968,13 +1968,6 @@ namespace sc::ecs {
         return Failed{LoadError::Damaged};
       }
 
-      // TODO: loading 5M entities takes about 8 times as long when half of them
-      // were left out (160 instead of 20 ms), though there is less to unpack.
-      // Taking on the allocator is 24 ms of it, with the free indices sorted;
-      // the rest is not found yet. Unpacking and scattering the values is not it
-      // (44 instead of 84 us per half full page against unpacking a whole one).
-      // Looking up the page of every free index below is the first suspect.
-      //
       // The living entities of every page, which alone may have components.
       std::vector<std::pair<uint32_t, PageMask>> living(state.pages.size());
       for (size_t i = 0; i < living.size(); ++i) {
@@ -1987,9 +1980,16 @@ namespace sc::ecs {
         return found != living.end() && found->first == number ? &found->second : nullptr;
       };
       for (const internal::AllocatorState::Area &area: state.areas) {
+        // The indices of a page mostly come together.
+        uint32_t lastPage = ~uint32_t{0};
+        PageMask *mask = nullptr;
         for (const uint32_t index: area.free) {
+          if (index >> PAGE_BITS != lastPage) {
+            lastPage = index >> PAGE_BITS;
+            mask = livingOf(lastPage);
+          }
           const uint32_t slot = index & (PAGE_SIZE - 1);
-          (*livingOf(index >> PAGE_BITS))[slot / 64] &= ~(uint64_t{1} << (slot % 64));
+          (*mask)[slot / 64] &= ~(uint64_t{1} << (slot % 64));
         }
       }
 

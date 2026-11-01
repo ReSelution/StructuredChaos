@@ -896,12 +896,16 @@ namespace sc::ecs::internal {
       if (!std::ranges::all_of(owning, [](bool owns) { return owns; })) {
         return false;
       }
-      std::vector<uint32_t> indices;
-      indices.reserve(freeCount);
+      // A bit per slot of the pages finds an index twice. Sorting them made a load
+      // of 5M entities with every second one free take 168 instead of 23 ms: their
+      // order sent the sort to its heapsort.
+      constexpr size_t PAGE_WORD_COUNT = PAGE_SIZE / 64;
+      std::vector<uint64_t> seen(pages.size() * PAGE_WORD_COUNT, 0);
       for (const AllocatorState::Area &area: state.areas) {
         // The indices of a page mostly come together: one search for each of
         // them would be the most of this.
         uint32_t lastPage = ~uint32_t{0};
+        uint64_t *words = nullptr;
         for (const uint32_t index: area.free) {
           const uint32_t page = index >> PAGE_BITS;
           if (page != lastPage) {
@@ -910,12 +914,17 @@ namespace sc::ecs::internal {
               return false;
             }
             lastPage = page;
+            words = seen.data() + (static_cast<size_t>(found - pages.begin()) * PAGE_WORD_COUNT);
           }
-          indices.push_back(index);
+          const uint32_t slot = index & (PAGE_SIZE - 1);
+          const uint64_t bit = uint64_t{1} << (slot % 64);
+          if ((words[slot / 64] & bit) != 0) {
+            return false;
+          }
+          words[slot / 64] |= bit;
         }
       }
-      std::ranges::sort(indices);
-      return std::ranges::adjacent_find(indices) == indices.end();
+      return true;
     }
 
     [[nodiscard]] std::atomic<uint32_t *> *blocks() const noexcept {
