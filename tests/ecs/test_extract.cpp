@@ -503,7 +503,9 @@ TEST_CASE("warm fetches the memory of the next extract", "[ecs][extract]") {
     checkSame(from, to);
   }
   SECTION("a job that never runs holds nothing up once it is gone") {
-    { auto job = extractor.warmJob(from); }
+    {
+      auto job = extractor.warmJob(from);
+    }
     extractor.extract(from);
     checkSame(from, to);
   }
