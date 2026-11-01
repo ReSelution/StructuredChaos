@@ -3857,3 +3857,15 @@ TEST_CASE("the hash of reflect stays", "[ecs][save]") {
   CHECK(sc::ecs::internal::reflectHash<ReflectBefore>() == REFLECT_HASH_BEFORE);
   CHECK(sc::ecs::internal::reflectHash<ReflectOuter>() == REFLECT_HASH_OUTER);
 }
+
+static_assert(std::is_constructible_v<WorldSaver, const SaveSchema &, const sc::io::Codec &>);
+static_assert(!std::is_constructible_v<WorldSaver, SaveSchema, const sc::io::Codec &>);
+static_assert(!std::is_constructible_v<WorldSaver, const SaveSchema &, sc::io::Codec &&>);
+
+TEST_CASE("nothing is written that could not be loaded", "[ecs][save]") {
+  using sc::ecs::internal::checkSavedBytes;
+  using sc::ecs::internal::MAX_CUSTOM_FRAME_BYTES;
+  CHECK_NOTHROW(checkSavedBytes(MAX_CUSTOM_FRAME_BYTES, MAX_CUSTOM_FRAME_BYTES, "test"));
+  CHECK_THROWS_AS(checkSavedBytes(MAX_CUSTOM_FRAME_BYTES + 1, MAX_CUSTOM_FRAME_BYTES, "test"), std::length_error);
+}
+

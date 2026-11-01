@@ -358,6 +358,14 @@ namespace sc::ecs::internal {
   // What a block may unpack to at most: a larger number is damage.
   inline constexpr uint64_t MAX_BLOCK_BYTES = uint64_t{64} << 30;
 
+  // A save loadWorld would call damaged is not to be written: better a failed save, and
+  // the old file still there, than a file that looks well until it is loaded.
+  inline void checkSavedBytes(uint64_t bytes, uint64_t limit, const char *what) {
+    if (bytes > limit) {
+      throw std::length_error(std::string{"sc::ecs: more than a save can hold of "} + what);
+    }
+  }
+
   [[nodiscard]] inline uint64_t hashOf(std::span<const std::byte> bytes) noexcept {
     return sc::hash(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size());
   }
@@ -1697,6 +1705,10 @@ namespace sc::ecs {
   public:
     // Keeps references to both.
     WorldSaver(const SaveSchema &schema, const io::Codec &codec) : m_schema(schema), m_codec(codec) {}
+    // Those references would dangle.
+    WorldSaver(const SaveSchema &&schema, const io::Codec &codec) = delete;
+    WorldSaver(const SaveSchema &schema, const io::Codec &&codec) = delete;
+    WorldSaver(const SaveSchema &&schema, const io::Codec &&codec) = delete;
 
     // A write under way has to be done first: it reads the copy.
     ~WorldSaver() { waitUntilWritten(); }
@@ -2465,6 +2477,7 @@ namespace sc::ecs {
       for (size_t i = 0; i < m_blockCopies.size(); ++i) {
         const internal::SavedBlock &block = m_schema.m_blocks[i];
         gatherGlobal(m_blockCopies[i], gathered);
+        internal::checkSavedBytes(gathered.size(), internal::MAX_BLOCK_BYTES, "a block");
         const size_t nameAt = at + sizeof(internal::BlockHead);
         const size_t dataAt = nameAt + block.name.size();
         std::memcpy(out.data() + nameAt, block.name.data(), block.name.size());
@@ -2586,10 +2599,6 @@ namespace sc::ecs {
 
     // What the write function wrote for the components that are saved, each with
     // its size in front, and what is left out taken out of their lists.
-    //
-    // TODO: loadWorld refuses a frame past MAX_CUSTOM_FRAME_BYTES as damage, but
-    // nothing here stops one: a page whose components write more than 4 GiB makes
-    // a save that cannot be loaded, without a word when it is written.
     void gatherCustom(const internal::PageCopy &page, std::vector<std::byte> &to) const {
       to.clear();
       size_t place = 0;
@@ -2625,6 +2634,7 @@ namespace sc::ecs {
           start = end;
         }
       }
+      internal::checkSavedBytes(to.size(), internal::MAX_CUSTOM_FRAME_BYTES, "custom components of a page");
     }
 
     // The list at the place of the blob without what is left out, and where
