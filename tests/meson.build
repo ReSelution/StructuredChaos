@@ -40,6 +40,17 @@ test_ecs = executable(
 
 test('ECS Tests', test_ecs, env: test_env, timeout: test_timeout)
 
+# What must not compile, which no test in a program can say. Takes the flags from
+# compile_commands.json: a cross build has others, and tests the same rules natively.
+if not meson.is_cross_build()
+  test(
+    'ECS Compile Failures',
+    find_program('python3'),
+    args: [files('compile_fail/run.py'), meson.project_build_root()],
+    timeout: 600,
+  )
+endif
+
 # Not tests: run under perf stat by hand, see the files.
 executable(
   'perf_ecs_commands',
