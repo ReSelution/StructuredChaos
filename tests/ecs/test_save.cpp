@@ -3956,3 +3956,121 @@ TEST_CASE("a global value is checked as reflect does", "[ecs][save]") {
   }
 }
 
+// A save written on Linux, which has to be what Windows writes to the byte, and loads
+// on both: all this runs on both. Without padding in its types, and without a codec,
+// whose output may differ by version. To make the file, once, as for the other one:
+//   SC_GOLDEN_OUT=tests/ecs/save_golden_reflect.inc build-debug/tests/test_ecs "[.golden-reflect-write]"
+namespace {
+
+  constexpr unsigned char GOLDEN_REFLECT_SAVE[] = {
+#include "save_golden_reflect.inc"
+  };
+
+  struct PlatformInner {
+    float a;
+    int32_t b;
+  };
+  struct PlatformUnit {
+    int32_t count;
+    float speed;
+    std::array<float, 2> values;
+    PlatformInner inner;
+    std::array<PlatformInner, 2> inners;
+    float list[2];
+  };
+  struct PlatformLink {
+    Entity entity;
+  };
+  struct PlatformClock {
+    double seconds;
+  };
+
+  SaveSchema platformSchema() {
+    SaveSchema schema;
+    schema.reflect<PlatformUnit>("platform/unit", 1);
+    schema.reflect<PlatformLink>("platform/link", 1);
+    schema.custom<std::string>(
+        "platform/text", 1, [](const std::string &text, sc::ecs::SaveWriter &writer) { writer.putString(text); },
+        [](sc::ecs::SaveReader &reader) { return reader.getString(); });
+    schema.global<PlatformClock>("platform/clock", 1);
+    schema.set<PlatformUnit, PlatformLink>("platform/set");
+    schema.block("platform/block", 1, [](sc::ecs::SaveWriter &writer) { writer.putString("block"); });
+    return schema;
+  }
+
+  std::vector<Entity> fillPlatform(World &world) {
+    std::vector<Entity> entities;
+    for (uint32_t i = 0; i < 300; ++i) {
+      const Entity entity = world.create<PlatformUnit, PlatformLink>();
+      const auto value = static_cast<float>(i);
+      world.emplace<PlatformUnit>(
+          entity, PlatformUnit{.count = static_cast<int32_t>(i),
+                               .speed = value,
+                               .values = {value, 1.0f},
+                               .inner = {.a = value, .b = 2},
+                               .inners = {PlatformInner{.a = 3.0f, .b = 4}, PlatformInner{.a = 5.0f, .b = 6}},
+                               .list = {7.0f, value}});
+      if (i % 3 == 0) {
+        world.emplace<PlatformLink>(entity, entities.empty() ? entity : entities.back());
+      }
+      if (i % 50 == 0) {
+        world.emplace<std::string>(entity, "text " + std::to_string(i));
+      }
+      entities.push_back(entity);
+    }
+    world.destroy(entities[17]);
+    world.setGlobal<PlatformClock>(2.5);
+    return entities;
+  }
+
+} // namespace
+
+TEST_CASE("write the save for other platforms", "[.golden-reflect-write]") {
+  sc::threading::init();
+  const char *const out = std::getenv("SC_GOLDEN_OUT"); // NOLINT(concurrency-mt-unsafe): nothing else runs yet
+  REQUIRE(out != nullptr);
+  const SaveSchema schema = platformSchema();
+  World world;
+  fillPlatform(world);
+  const std::vector<std::byte> image = save(world, schema, sc::io::noneCodec());
+  std::ofstream file{out};
+  for (size_t i = 0; i < image.size(); ++i) {
+    file << static_cast<unsigned>(image[i]) << (i % 24 == 23 ? ",\n" : ",");
+  }
+  file << '\n';
+  REQUIRE(file.good());
+}
+
+TEST_CASE("a save is the same on every platform", "[ecs][save]") {
+  sc::threading::init();
+  const auto golden = std::as_bytes(std::span{GOLDEN_REFLECT_SAVE});
+  const SaveSchema schema = platformSchema();
+  World world;
+  const std::vector<Entity> entities = fillPlatform(world);
+
+  SECTION("written to the byte") {
+    const std::vector<std::byte> image = save(world, schema, sc::io::noneCodec());
+    CHECK(image.size() == golden.size());
+    CHECK(std::ranges::equal(image, golden));
+  }
+  SECTION("and loads with its values") {
+    World to;
+    const auto loaded = loadWorld(to, schema, golden);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->unusedBlocks.empty());
+    CHECK(to.global<PlatformClock>().seconds == 2.5);
+    CHECK_FALSE(to.valid(entities[17]));
+    const PlatformUnit &unit = std::as_const(to).get<PlatformUnit>(entities[299]);
+    CHECK(unit.count == 299);
+    CHECK(unit.values[1] == 1.0f);
+    CHECK(unit.inners[1].b == 6);
+    CHECK(unit.list[1] == 299.0f);
+    CHECK(std::as_const(to).get<std::string>(entities[50]) == "text 50");
+    CHECK(std::as_const(to).get<PlatformLink>(entities[3]).entity == entities[2]);
+    std::string block;
+    const auto found = sc::ecs::readSaveBlock(golden, "platform/block",
+                                              [&](sc::ecs::SaveReader &reader) { block = reader.getString(); });
+    REQUIRE(found.has_value());
+    CHECK(block == "block");
+  }
+}
