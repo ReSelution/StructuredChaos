@@ -3465,3 +3465,395 @@ TEST_CASE("warm fetches the memory of the next snapshot", "[ecs][save]") {
     CHECK(written(saver) == fullImage(world, schema));
   }
 }
+
+namespace {
+
+  struct ReflectBefore {
+    float x;
+    float y;
+  };
+  struct ReflectSwapped {
+    float y;
+    float x;
+  };
+  struct ReflectRenamed {
+    float x;
+    float height;
+  };
+  struct ReflectMixed {
+    float a;
+    int32_t b;
+  };
+  struct ReflectMixedSwapped {
+    int32_t b;
+    float a;
+  };
+  struct ReflectInt {
+    float x;
+    int32_t y;
+  };
+  struct ReflectInner {
+    float a;
+    int32_t b;
+  };
+  struct ReflectInnerSwapped {
+    int32_t b;
+    float a;
+  };
+  struct ReflectOuter {
+    uint8_t small;
+    ReflectInner inner;
+    float array[3];
+    ReflectInner inners[2];
+  };
+  struct ReflectOuterChanged {
+    uint8_t small;
+    ReflectInnerSwapped inner;
+    float array[3];
+    ReflectInner inners[2];
+  };
+  struct ReflectArrayChanged {
+    uint8_t small;
+    ReflectInner inner;
+    float array[3];
+    ReflectInnerSwapped inners[2];
+  };
+  struct ReflectEmpty {};
+  struct ReflectHandle {
+    Entity entity;
+    float weight;
+  };
+
+  // 40 members, for what has no limit on them.
+  struct ReflectMany {
+    float a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9;
+    float c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9;
+  };
+
+} // namespace
+
+TEST_CASE("reflect works out a layout from the type", "[ecs][save]") {
+  sc::threading::init();
+  const auto loadedAs = [](auto type, const std::vector<std::byte> &image) {
+    SaveSchema now;
+    now.reflect<typename decltype(type)::type>("test/reflect", 1);
+    World to;
+    return loadWorld(to, now, image);
+  };
+  SaveSchema before;
+  before.reflect<ReflectBefore>("test/reflect", 1);
+  World from;
+  const Entity entity = from.create();
+  from.emplace<ReflectBefore>(entity, 1.0f, 2.0f);
+  const std::vector<std::byte> image = save(from, before);
+
+  SECTION("the same loads, with its values") {
+    World to;
+    REQUIRE(loadWorld(to, before, image).has_value());
+    CHECK(std::as_const(to).get<ReflectBefore>(entity).y == 2.0f);
+  }
+  SECTION("a member of another kind") {
+    const auto loaded = loadedAs(std::type_identity<ReflectInt>{}, image);
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().name == "test/reflect");
+  }
+  SECTION("members of one kind that changed places") {
+    CHECK(loadedAs(std::type_identity<ReflectSwapped>{}, image).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("a member that is only renamed") {
+    CHECK(loadedAs(std::type_identity<ReflectRenamed>{}, image).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("members of different kinds that changed places") {
+    SaveSchema mixed;
+    mixed.reflect<ReflectMixed>("test/mixed", 1);
+    World source;
+    source.emplace<ReflectMixed>(source.create(), 1.0f, 2);
+    SaveSchema now;
+    now.reflect<ReflectMixedSwapped>("test/mixed", 1);
+    World to;
+    CHECK(loadWorld(to, now, save(source, mixed)).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("a new version goes through migrate") {
+    SaveSchema now;
+    now.reflect<ReflectSwapped>("test/reflect", 2).migrate<ReflectBefore>(1, [](const ReflectBefore &old) {
+      return ReflectSwapped{.y = old.y, .x = old.x};
+    });
+    World to;
+    REQUIRE(loadWorld(to, now, image).has_value());
+    CHECK(std::as_const(to).get<ReflectSwapped>(entity).x == 1.0f);
+  }
+  SECTION("not what a layout makes of the same members, which knows no names") {
+    SaveSchema now;
+    now.bytes<ReflectBefore>("test/reflect", 1).layout(&ReflectBefore::x, &ReflectBefore::y);
+    World to;
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+  }
+}
+
+TEST_CASE("reflect looks into structs and arrays", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema before;
+  before.reflect<ReflectOuter>("test/reflect", 1);
+  World from;
+  const Entity entity = from.create();
+  from.emplace<ReflectOuter>(entity, ReflectOuter{.small = 1, .inner = {.a = 2.0f, .b = 3}, .array = {4.0f, 5.0f, 6.0f}, .inners = {}});
+  const std::vector<std::byte> image = save(from, before);
+
+  SECTION("the same") {
+    World to;
+    REQUIRE(loadWorld(to, before, image).has_value());
+    CHECK(std::as_const(to).get<ReflectOuter>(entity).array[2] == 6.0f);
+  }
+  SECTION("members changed inside a struct") {
+    SaveSchema now;
+    now.reflect<ReflectOuterChanged>("test/reflect", 1);
+    World to;
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("members changed inside an array of structs") {
+    SaveSchema now;
+    now.reflect<ReflectArrayChanged>("test/reflect", 1);
+    World to;
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+  }
+}
+
+TEST_CASE("reflect takes tags, handles and many members", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.reflect<ReflectEmpty>("test/empty", 1);
+  schema.reflect<ReflectHandle>("test/handle", 1);
+  schema.reflect<ReflectMany>("test/many", 1);
+  World from;
+  const Entity entity = from.create();
+  from.emplace<ReflectEmpty>(entity);
+  from.emplace<ReflectHandle>(entity, entity, 1.5f);
+  ReflectMany many{};
+  many.d9 = 9.0f;
+  from.emplace<ReflectMany>(entity, many);
+  World to;
+  REQUIRE(loadWorld(to, schema, save(from, schema)).has_value());
+  CHECK(to.contains<ReflectEmpty>(entity));
+  CHECK(std::as_const(to).get<ReflectHandle>(entity).entity == entity);
+  CHECK(std::as_const(to).get<ReflectMany>(entity).d9 == 9.0f);
+}
+
+TEST_CASE("a schema refuses reflect as it does bytes", "[ecs][save]") {
+  SaveSchema schema;
+  schema.reflect<ReflectBefore>("test/reflect", 1);
+  CHECK_THROWS_AS(schema.reflect<ReflectBefore>("test/other", 1), std::logic_error);
+  CHECK_THROWS_AS(schema.reflect<ReflectSwapped>("test/reflect", 1), std::logic_error);
+}
+
+namespace {
+
+  struct ByNameInnerOld {
+    float a;
+    float b;
+  };
+  struct ByNameInnerNow {
+    float b;
+    float a;
+    float c = 7.0f;
+  };
+  struct ByNameOld {
+    float x;
+    float y;
+    int32_t gone;
+    ByNameInnerOld inner;
+    float list[2];
+  };
+  struct ByNameNow {
+    float y;
+    float x;
+    int32_t added = 5;
+    ByNameInnerNow inner;
+    float list[2];
+  };
+  struct WrongOld {
+    float x;
+    int32_t y;
+    int32_t gone;
+    ByNameInnerOld inner;
+    float list[2];
+  };
+
+} // namespace
+
+TEST_CASE("migrateByName copies what has the same name", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema old;
+  old.reflect<ByNameOld>("test/name", 1);
+  World from;
+  const Entity entity = from.create();
+  from.emplace<ByNameOld>(entity, ByNameOld{.x = 1.0f,
+                                            .y = 2.0f,
+                                            .gone = 3,
+                                            .inner = {.a = 4.0f, .b = 5.0f},
+                                            .list = {6.0f, 7.0f}});
+  const std::vector<std::byte> image = save(from, old);
+  SaveSchema now;
+  now.reflect<ByNameNow>("test/name", 2).migrateByName<ByNameOld>(1, sc::ecs::drop<"gone">);
+  World to;
+  REQUIRE(loadWorld(to, now, image).has_value());
+  const ByNameNow &value = std::as_const(to).get<ByNameNow>(entity);
+  CHECK(value.x == 1.0f);
+  CHECK(value.y == 2.0f);
+  CHECK(value.added == 5);
+  CHECK(value.inner.a == 4.0f);
+  CHECK(value.inner.b == 5.0f);
+  CHECK(value.inner.c == 7.0f);
+  CHECK(value.list[1] == 7.0f);
+}
+
+TEST_CASE("an old type must be what the save says", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema old;
+  old.reflect<ByNameOld>("test/name", 1);
+  World from;
+  from.emplace<ByNameOld>(from.create(), ByNameOld{});
+  const std::vector<std::byte> image = save(from, old);
+  World to;
+
+  SECTION("another one of the same size is refused") {
+    SaveSchema now;
+    now.reflect<ByNameNow>("test/name", 2).migrate<WrongOld>(1, [](const WrongOld &) { return ByNameNow{}; });
+    const auto loaded = loadWorld(to, now, image);
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().name == "test/name");
+  }
+  SECTION("the right one loads") {
+    SaveSchema now;
+    now.reflect<ByNameNow>("test/name", 2).migrate<ByNameOld>(1, [](const ByNameOld &) { return ByNameNow{}; });
+    CHECK(loadWorld(to, now, image).has_value());
+  }
+  SECTION("a save of a layout by hand is told as well") {
+    SaveSchema manual;
+    manual.bytes<ReflectBefore>("test/manual", 1).layout(&ReflectBefore::x, &ReflectBefore::y);
+    World source;
+    source.emplace<ReflectBefore>(source.create(), 1.0f, 2.0f);
+    const std::vector<std::byte> saved = save(source, manual);
+    SaveSchema right;
+    right.reflect<ReflectRenamed>("test/manual", 2).migrate<ReflectBefore>(1, [](const ReflectBefore &) {
+      return ReflectRenamed{};
+    });
+    World good;
+    CHECK(loadWorld(good, right, saved).has_value());
+    SaveSchema wrong;
+    wrong.reflect<ReflectRenamed>("test/manual", 2).migrate<ReflectInt>(1, [](const ReflectInt &) {
+      return ReflectRenamed{};
+    });
+    World bad;
+    CHECK(loadWorld(bad, wrong, saved).error() == LoadError::ComponentMismatch);
+  }
+}
+
+// On every compiler the same: this is in the saves made with reflect. If it fails, the
+// spelling of names by a compiler changed, or the hash: see memberNameIn.
+constexpr uint64_t REFLECT_HASH_BEFORE = 17723524412279089570u;
+constexpr uint64_t REFLECT_HASH_OUTER = 10540477279271593819u;
+
+constexpr uint64_t REFLECT_HASH_ARRAY = 5521996277874356719u;
+
+namespace {
+
+  struct ReflectStdArray {
+    uint32_t count;
+    std::array<float, 3> values;
+    std::array<ReflectInner, 2> inners;
+  };
+  struct ReflectStdArrayChanged {
+    uint32_t count;
+    std::array<float, 3> values;
+    std::array<ReflectInnerSwapped, 2> inners;
+  };
+
+} // namespace
+
+TEST_CASE("std::array counts as an array to reflect", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.reflect<ReflectStdArray>("test/array", 1);
+  World from;
+  const Entity entity = from.create();
+  from.emplace<ReflectStdArray>(entity, ReflectStdArray{.count = 3, .values = {1.0f, 2.0f, 3.0f}, .inners = {}});
+  const std::vector<std::byte> image = save(from, schema);
+
+  SECTION("whatever the standard library calls its member") {
+    // The same on Linux and on Windows, where this runs as well.
+    CHECK(sc::ecs::internal::reflectHash<ReflectStdArray>() == REFLECT_HASH_ARRAY);
+    World to;
+    REQUIRE(loadWorld(to, schema, image).has_value());
+    CHECK(std::as_const(to).get<ReflectStdArray>(entity).values[2] == 3.0f);
+  }
+  SECTION("what is inside it is looked into") {
+    SaveSchema now;
+    now.reflect<ReflectStdArrayChanged>("test/array", 1);
+    World to;
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+  }
+}
+
+TEST_CASE("acceptHash takes a layout that is known to be right", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema before;
+  before.reflect<ReflectBefore>("test/reflect", 1);
+  World from;
+  const Entity entity = from.create();
+  from.emplace<ReflectBefore>(entity, 1.0f, 2.0f);
+  const std::vector<std::byte> image = save(from, before);
+
+  SaveSchema refused;
+  refused.reflect<ReflectRenamed>("test/reflect", 1);
+  World first;
+  const auto loaded = loadWorld(first, refused, image);
+  REQUIRE(loaded.error() == LoadError::ComponentMismatch);
+  CHECK(loaded.error().savedHash == sc::ecs::internal::reflectHash<ReflectBefore>());
+  CHECK(loaded.error().expectedHash == sc::ecs::internal::reflectHash<ReflectRenamed>());
+
+  SECTION("what the failure says loads, with the values of the bytes") {
+    SaveSchema now;
+    now.reflect<ReflectRenamed>("test/reflect", 1).acceptHash(loaded.error().savedHash);
+    World to;
+    REQUIRE(loadWorld(to, now, image).has_value());
+    CHECK(std::as_const(to).get<ReflectRenamed>(entity).height == 2.0f);
+  }
+  SECTION("another one does not") {
+    SaveSchema now;
+    now.reflect<ReflectRenamed>("test/reflect", 1).acceptHash(loaded.error().savedHash + 1);
+    World to;
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("also for an old type") {
+    SaveSchema now;
+    now.reflect<ReflectRenamed>("test/reflect", 2)
+        .migrate<ReflectInt>(1, [](const ReflectInt &old) { return ReflectRenamed{.x = old.x, .height = 9.0f}; })
+        .acceptHash(loaded.error().savedHash);
+    World to;
+    REQUIRE(loadWorld(to, now, image).has_value());
+    CHECK(std::as_const(to).get<ReflectRenamed>(entity).height == 9.0f);
+    SaveSchema strict;
+    strict.reflect<ReflectRenamed>("test/reflect", 2).migrate<ReflectInt>(1, [](const ReflectInt &) {
+      return ReflectRenamed{};
+    });
+    World other;
+    const auto wrong = loadWorld(other, strict, image);
+    CHECK(wrong.error() == LoadError::ComponentMismatch);
+    CHECK(wrong.error().savedHash == loaded.error().savedHash);
+    CHECK(wrong.error().expectedHash == sc::ecs::internal::reflectHash<ReflectInt>());
+  }
+  SECTION("not for a custom component") {
+    SaveSchema custom;
+    auto rules = custom.custom<ReflectBefore>(
+        "test/custom", 1, [](const ReflectBefore &, sc::ecs::SaveWriter &) {},
+        [](sc::ecs::SaveReader &) { return ReflectBefore{}; });
+    CHECK_THROWS_AS(rules.acceptHash(1), std::logic_error);
+  }
+}
+
+TEST_CASE("the hash of reflect stays", "[ecs][save]") {
+  CHECK(sc::ecs::internal::memberNames<ReflectBefore>()[1] == "y");
+  CHECK(sc::ecs::internal::memberNames<ReflectOuter>()[3] == "inners");
+  CHECK(sc::ecs::internal::reflectHash<ReflectBefore>() == REFLECT_HASH_BEFORE);
+  CHECK(sc::ecs::internal::reflectHash<ReflectOuter>() == REFLECT_HASH_OUTER);
+}

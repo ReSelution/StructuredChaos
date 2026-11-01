@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -119,6 +120,10 @@ namespace sc::ecs {
     // with UnknownComponent and ComponentMismatch always, with Damaged if a
     // read or migrate function found it.
     std::string name;
+    // Of a ComponentMismatch for a layout, what the save says and what was looked for:
+    // the first is for Rules::acceptHash. 0 for all else.
+    uint64_t savedHash = 0;
+    uint64_t expectedHash = 0;
     // Of a read function that went wrong: the index of the entity whose component
     // it was reading (indexOf), and how many bytes of its section it left unread,
     // 0 if it read too far or threw. NO_INDEX for all else.
@@ -473,6 +478,224 @@ namespace sc::ecs::internal {
     std::vector<uint64_t> lists;
   };
 
+  // Where a member lies and what kind of number it is, for a layout of a component.
+  struct LayoutMember {
+    uint64_t offset;
+    uint64_t size;
+    uint64_t alignment;
+    uint64_t kind;
+  };
+
+  // Part of what a save holds: these numbers stay.
+  template<typename Member>
+  [[nodiscard]] constexpr uint64_t layoutKind() noexcept {
+    if constexpr (std::is_same_v<Member, bool>) {
+      return 4;
+    } else if constexpr (std::is_floating_point_v<Member>) {
+      return 1;
+    } else if constexpr (std::is_integral_v<Member>) {
+      return std::is_signed_v<Member> ? 2 : 3;
+    } else if constexpr (std::is_enum_v<Member>) {
+      return 5;
+    } else {
+      return 0;
+    }
+  }
+
+  [[nodiscard]] inline uint64_t layoutHash(uint64_t bytes, std::span<const LayoutMember> members) {
+    std::vector<uint64_t> hashed{bytes};
+    for (const LayoutMember &member: members) {
+      hashed.insert(hashed.end(), {member.offset, member.size, member.kind});
+    }
+    return hashOf(std::as_bytes(std::span{hashed}));
+  }
+
+  // A type a structured binding would take apart through tuple_size and get: its
+  // members are not what it binds, and what those are called differs by standard
+  // library, as for std::array (_M_elems, _Elems).
+  template<typename T>
+  // NOLINTNEXTLINE(modernize-type-traits): tuple_size_v of a type without one is an error, not false
+  concept HasTupleSize = requires { std::tuple_size<T>::value; };
+
+  // What reflection goes into: its members can be bound one by one, whatever they are.
+  template<typename T>
+  inline constexpr bool isReflectable =
+      std::is_aggregate_v<T> && std::is_standard_layout_v<T> && !std::is_empty_v<T> && !HasTupleSize<T>;
+
+  // What arrays hold, of both kinds, also of each other.
+  template<typename T>
+  struct ArrayElement {
+    using type = T;
+  };
+  template<typename T, size_t N>
+  struct ArrayElement<T[N]> : ArrayElement<T> {};
+  template<typename T, size_t N>
+  struct ArrayElement<std::array<T, N>> : ArrayElement<T> {};
+  template<typename T>
+  using ArrayElementOf = ArrayElement<std::remove_cv_t<T>>::type;
+
+  // Never read, only named: what spells the name of a member, and has its addresses.
+  template<typename T>
+  union ReflectObject {
+    char none;
+    T value;
+    constexpr ReflectObject() : none() {}
+    constexpr ~ReflectObject() {}
+  };
+  template<typename T>
+  inline constinit ReflectObject<T> reflectObject{};
+
+  // The name of the compiler for the object at the address, with it its member.
+  template<auto ADDRESS>
+  [[nodiscard]] consteval std::string_view spelledAddress() noexcept {
+    return std::string_view{__PRETTY_FUNCTION__};
+  }
+
+  // The name of the member in such a spelling: Clang "[ADDRESS = &object.value.speed]",
+  // GCC "[with auto ADDRESS = (& object.value.speed); ...]". Part of what a save holds:
+  // tests compare what comes out of this on every compiler with a fixed hash.
+  [[nodiscard]] consteval std::string_view memberNameIn(std::string_view spelled) noexcept {
+    const size_t start = spelled.find("ADDRESS = ");
+    std::string_view rest = spelled.substr(start);
+    const size_t stop = rest.find_first_of(";]");
+    rest = rest.substr(0, stop);
+    rest = rest.substr(0, rest.find_last_not_of(" )") + 1);
+    return rest.substr(rest.find_last_of(".:> ") + 1);
+  }
+
+// Bindings as a pack are C++26; Clang and GCC take them in C++23 with this warning.
+// That is what spares a limit on the number of members, as structured bindings
+// without a pack would have, and also counts an array as one member.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wc++26-extensions"
+
+  // The names of the members of T, in their order.
+  template<typename T>
+  [[nodiscard]] consteval auto memberNames() {
+    static constexpr T &object = reflectObject<T>.value;
+    auto &[... each] = object;
+    return std::array<std::string_view, sizeof...(each)>{memberNameIn(spelledAddress<&each>())...};
+  }
+
+  // Into hashed the members of T, those of a struct or array of structs in it right
+  // behind it, each with its offset from base and its name.
+  template<typename T>
+  void reflectHashed(std::vector<std::byte> &hashed, uint64_t base) {
+    static constexpr auto NAMES = memberNames<T>();
+    T &object = reflectObject<T>.value;
+    auto &[... each] = object;
+    size_t place = 0;
+    const auto addOne = [&](const auto &member) {
+      using Member = std::remove_cvref_t<decltype(member)>;
+      using Inner = ArrayElementOf<Member>;
+      static_assert(!std::is_pointer_v<Inner> && !std::is_member_pointer_v<Inner>,
+                    "sc::ecs: reflect: a pointer means nothing to a later run; use custom");
+      const uint64_t offset =
+          base + uint64_t{reinterpret_cast<uintptr_t>(&member) - reinterpret_cast<uintptr_t>(&object)};
+      const std::string_view name = NAMES[place++];
+      const std::array<uint64_t, 4> numbers{offset, sizeof(Member), layoutKind<Inner>(), name.size()};
+      const auto bytes = std::as_bytes(std::span{numbers});
+      hashed.insert(hashed.end(), bytes.begin(), bytes.end());
+      const auto text = std::as_bytes(std::span{name});
+      hashed.insert(hashed.end(), text.begin(), text.end());
+      if constexpr (isReflectable<Inner>) {
+        reflectHashed<Inner>(hashed, offset);
+      }
+    };
+    // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): only addresses are taken
+    (addOne(each), ...);
+  }
+
+  // Of SaveSchema::reflect: where the members lie, what kind they are, how they are
+  // called. Part of what a save holds.
+  template<typename T>
+  [[nodiscard]] uint64_t reflectHash() {
+    const uint64_t bytes = sizeof(T);
+    std::vector<std::byte> hashed;
+    const auto start = std::as_bytes(std::span{&bytes, 1});
+    hashed.insert(hashed.end(), start.begin(), start.end());
+    reflectHashed<T>(hashed, 0);
+    return hashOf(hashed);
+  }
+
+  // What Rules::layout with the members of T in their order comes to, for a save
+  // that was made with it: looks at no names, nor into members.
+  template<typename T>
+  [[nodiscard]] uint64_t plainLayoutHash() {
+    T &object = reflectObject<T>.value;
+    auto &[... each] = object;
+    std::vector<LayoutMember> members;
+    const auto addOne = [&](const auto &member) {
+      using Member = std::remove_cvref_t<decltype(member)>;
+      members.push_back({.offset = uint64_t{reinterpret_cast<uintptr_t>(&member) - reinterpret_cast<uintptr_t>(&object)},
+                         .size = sizeof(Member),
+                         .alignment = alignof(Member),
+                         .kind = layoutKind<std::remove_all_extents_t<Member>>()});
+    };
+    // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): only addresses are taken
+    (addOne(each), ...);
+    return layoutHash(sizeof(T), members);
+  }
+
+  [[nodiscard]] consteval size_t nameIndex(std::span<const std::string_view> names, std::string_view name) {
+    for (size_t i = 0; i < names.size(); ++i) {
+      if (names[i] == name) {
+        return i;
+      }
+    }
+    return names.size();
+  }
+
+  // A member of the same name: the same type, or structs that go on the same way.
+  template<typename To, typename From>
+  void assignByName(To &to, const From &from);
+
+  // Of the member at I of To, what From has of its name.
+  template<typename To, typename From, size_t I, typename ToTied, typename FromTied>
+  void copyMemberByName(ToTied &to, const FromTied &from) {
+    static constexpr auto TO = memberNames<To>();
+    static constexpr auto FROM = memberNames<From>();
+    static constexpr size_t AT = nameIndex(FROM, TO[I]);
+    if constexpr (AT != FROM.size()) {
+      assignByName(std::get<I>(to), std::get<AT>(from));
+    }
+  }
+
+  template<typename To, typename From, typename ToTied, typename FromTied, size_t... Is>
+  void copyMembersByName(ToTied &to, const FromTied &from, std::index_sequence<Is...>) {
+    (copyMemberByName<To, From, Is>(to, from), ...);
+  }
+
+  // Every member of To that From has by name. Those only To has stay as they are. Goes
+  // through ties: Clang 22 crashes on the pack of a binding inside a generic lambda.
+  template<typename To, typename From>
+  void copyByName(To &to, const From &from) {
+    auto &[... toMembers] = to;
+    const auto &[... fromMembers] = from;
+    auto toTied = std::tie(toMembers...);
+    const auto fromTied = std::tie(fromMembers...);
+    copyMembersByName<To, From>(toTied, fromTied, std::make_index_sequence<sizeof...(toMembers)>{});
+  }
+
+  template<typename To, typename From>
+  void assignByName(To &to, const From &from) {
+    if constexpr (std::is_same_v<To, From>) {
+      std::memcpy(static_cast<void *>(&to), static_cast<const void *>(&from), sizeof(To));
+    } else if constexpr (isReflectable<To> && isReflectable<From>) {
+      // No drop reaches in here: what would go without a word goes through a function.
+      static constexpr auto TO = memberNames<To>();
+      static_assert(std::ranges::all_of(memberNames<From>(),
+                                        [](std::string_view name) { return nameIndex(TO, name) != TO.size(); }),
+                    "sc::ecs: migrateByName: a member inside a struct would be lost; write the function");
+      copyByName(to, from);
+    } else {
+      static_assert(std::is_same_v<To, From>,
+                    "sc::ecs: migrateByName: a member of the same name and another type needs a function");
+    }
+  }
+
+#pragma GCC diagnostic pop
+
   // Called with a page of the copy, its first index and the generations of its
   // slots: sets the bits of what a test function leaves out.
   using PageTest = std::function<void(const PageCopy &, uint32_t, const uint32_t *, PageMask &)>;
@@ -485,6 +708,10 @@ namespace sc::ecs::internal {
   struct Migration {
     uint32_t from;
     uint64_t oldBytes;
+    // What a save of the type it names would say, if it can be told: of
+    // SaveSchema::reflect and of Rules::layout. 0 if it cannot.
+    uint64_t oldReflectHash = 0;
+    uint64_t oldPlainHash = 0;
     // Makes the component at the place from the bytes of an old one.
     std::function<void(std::byte *, const std::byte *)> convert;
   };
@@ -551,8 +778,10 @@ namespace sc::ecs::internal {
     std::vector<GoneTest> goneTests;
     // Goes through SaveSchema::custom.
     bool custom = false;
-    // Of Rules::layout, 0 without.
+    // Of Rules::layout or SaveSchema::reflect, 0 without.
     uint64_t layoutHash = 0;
+    // Of Rules::acceptHash.
+    std::vector<uint64_t> acceptedHashes;
     std::vector<Migration> migrations;
   };
 
@@ -877,6 +1106,24 @@ namespace sc::ecs::internal {
 
 namespace sc::ecs {
 
+  // A member of an old type that goes with SaveSchema::Rules::migrateByName.
+  template<size_t N>
+  struct MemberName {
+    char text[N]{};
+    // NOLINTNEXTLINE(*-explicit-*, *-avoid-c-arrays): what a string literal gives
+    consteval MemberName(const char (&from)[N]) {
+      std::copy_n(from, N, text);
+    }
+  };
+
+  template<MemberName NAME_OF>
+  struct DropMember {
+    static constexpr std::string_view NAME{NAME_OF.text};
+  };
+
+  template<MemberName NAME_OF>
+  inline constexpr DropMember<NAME_OF> drop{};
+
   // What a save holds of a world, and how a save is read back. A component with
   // entities or a global value that the schema does not name makes
   // WorldSaver::snapshot throw: better than a save that quietly lacks it.
@@ -937,6 +1184,56 @@ namespace sc::ecs {
         return *this;
       }
 
+      // A save that says this about its layout, of the same version or an old type,
+      // is taken to be what the schema says: for one that is known to be right though
+      // it says otherwise, after a compiler spelt the names of members another way or
+      // a member was only renamed. LoadFailure::savedHash has the number to put here.
+      // Nothing checks then that it holds, and what it read is what the bytes say.
+      Rules &acceptHash(uint64_t hash) {
+        if (m_entry.custom) {
+          throw std::logic_error("sc::ecs: a custom component has no layout to accept");
+        }
+        m_entry.acceptedHashes.push_back(hash);
+        return *this;
+      }
+
+      // migrate with the function written for you: every member of T that Old has by
+      // name is copied, also in structs in it; those Old has not stay as T{} has them.
+      // A member of Old that T has not does not compile unless drop<"name"> says it is
+      // to go, so that a renamed one is not lost without a word: for that, write the
+      // function. Another type under the same name does not compile either, nor does a
+      // member lost inside a struct: drop only names those of Old itself.
+      //
+      //   schema.reflect<Unit>("game/unit", 2).migrateByName<UnitV1>(1, drop<"oldField">);
+      template<typename Old, typename... Drops>
+      Rules &migrateByName(uint32_t from, Drops...) {
+        static_assert(internal::isReflectable<Old> && internal::isReflectable<T>,
+                      "sc::ecs: migrateByName needs plain structs");
+        static_assert(std::is_default_constructible_v<T>);
+        static constexpr auto OLD = internal::memberNames<Old>();
+        static constexpr auto NOW = internal::memberNames<T>();
+        static constexpr std::array<std::string_view, sizeof...(Drops)> DROPPED{Drops::NAME...};
+        static_assert(std::ranges::all_of(DROPPED, [](std::string_view name) {
+                        return internal::nameIndex(OLD, name) != OLD.size();
+                      }),
+                      "sc::ecs: migrateByName: drop of a member the old type does not have");
+        static_assert(std::ranges::all_of(DROPPED, [](std::string_view name) {
+                        return internal::nameIndex(NOW, name) == NOW.size();
+                      }),
+                      "sc::ecs: migrateByName: drop of a member the type still has");
+        static_assert(std::ranges::all_of(OLD, [](std::string_view name) {
+                        return internal::nameIndex(NOW, name) != NOW.size() ||
+                               internal::nameIndex(DROPPED, name) != DROPPED.size();
+                      }),
+                      "sc::ecs: migrateByName: a member of the old type would be lost: name it with drop, or if it "
+                      "was renamed, write the function");
+        return migrate<Old>(from, [](const Old &old) {
+          T now{};
+          internal::copyByName(now, old);
+          return now;
+        });
+      }
+
       // Names every member of T, each by where it lies and what kind of number it
       // is, for what the size cannot show: two members that changed places, a float
       // that became an int, without a new version. A save of the same version with
@@ -954,20 +1251,17 @@ namespace sc::ecs {
         }
         alignas(T) static const std::byte storage[sizeof(T)]{};
         const auto *const object = reinterpret_cast<const T *>(storage);
-        std::vector<LayoutMember> list;
+        std::vector<internal::LayoutMember> list;
         (list.push_back({.offset = uint64_t{reinterpret_cast<uintptr_t>(&(object->*members)) -
                                            reinterpret_cast<uintptr_t>(storage)},
                          .size = sizeof(Members),
                          .alignment = alignof(Members),
-                         .kind = kindOf<std::remove_all_extents_t<Members>>()}),
+                         .kind = internal::layoutKind<std::remove_all_extents_t<Members>>()}),
          ...);
-        std::vector<uint64_t> hashed{sizeof(T)};
-        for (const LayoutMember &member: list) {
-          hashed.insert(hashed.end(), {member.offset, member.size, member.kind});
-        }
-        std::ranges::sort(list, {}, &LayoutMember::offset);
+        const uint64_t hash = internal::layoutHash(sizeof(T), list);
+        std::ranges::sort(list, {}, &internal::LayoutMember::offset);
         uint64_t end = 0;
-        for (const LayoutMember &member: list) {
+        for (const internal::LayoutMember &member: list) {
           if (member.offset != ((end + member.alignment - 1) & ~(member.alignment - 1))) {
             throw std::logic_error("sc::ecs: layout has a gap, is a member missing?");
           }
@@ -976,13 +1270,15 @@ namespace sc::ecs {
         if (sizeof(T) != ((end + alignof(T) - 1) & ~(uint64_t{alignof(T)} - 1))) {
           throw std::logic_error("sc::ecs: layout ends early, is a member missing?");
         }
-        m_entry.layoutHash = internal::hashOf(std::as_bytes(std::span{hashed}));
+        m_entry.layoutHash = hash;
         return *this;
       }
 
       // A save of the given older version holds Old instead, of which the
       // function makes T when it is loaded: T(const Old &). One for every
-      // version that is still to be read. Whatever it throws but std::bad_alloc
+      // version that is still to be read. An Old that is a plain struct must have been
+      // what the save says, if it says: else LoadError::ComponentMismatch, for an Old
+      // copied wrong. Whatever it throws but std::bad_alloc
       // counts as damage. It may run on several threads at once. For a T that
       // has lost its members it still runs, and may say that the save is damaged.
       template<typename Old, typename Function>
@@ -994,9 +1290,17 @@ namespace sc::ecs {
           throw std::logic_error(
               "sc::ecs: a custom component reads its versions itself; the current one needs nothing");
         }
+        uint64_t oldReflectHash = 0;
+        uint64_t oldPlainHash = 0;
+        if constexpr (internal::isReflectable<Old>) {
+          oldReflectHash = internal::reflectHash<Old>();
+          oldPlainHash = internal::plainLayoutHash<Old>();
+        }
         m_entry.migrations.push_back(
             {.from = from,
              .oldBytes = sizeof(Old),
+             .oldReflectHash = oldReflectHash,
+             .oldPlainHash = oldPlainHash,
              .convert = [function = std::move(function)](std::byte *to, const std::byte *bytes) mutable {
                Old old{};
                std::memcpy(static_cast<void *>(&old), bytes, sizeof(Old));
@@ -1013,29 +1317,6 @@ namespace sc::ecs {
     private:
       friend class SaveSchema;
       Rules(SaveSchema &schema, internal::SavedColumn &entry) : m_schema(schema), m_entry(entry) {}
-
-      struct LayoutMember {
-        uint64_t offset;
-        uint64_t size;
-        uint64_t alignment;
-        uint64_t kind;
-      };
-
-      // Part of what a save holds: these numbers stay.
-      template<typename Member>
-      [[nodiscard]] static constexpr uint64_t kindOf() noexcept {
-        if constexpr (std::is_same_v<Member, bool>) {
-          return 4;
-        } else if constexpr (std::is_floating_point_v<Member>) {
-          return 1;
-        } else if constexpr (std::is_integral_v<Member>) {
-          return std::is_signed_v<Member> ? 2 : 3;
-        } else if constexpr (std::is_enum_v<Member>) {
-          return 5;
-        } else {
-          return 0;
-        }
-      }
 
       SaveSchema &m_schema;
       internal::SavedColumn &m_entry;
@@ -1059,6 +1340,29 @@ namespace sc::ecs {
       found.copyMask = true;
       found.copyValues = internal::Column<T>::HAS_VALUE;
       return Rules<T>{*this, found};
+    }
+
+    // T goes into a save as its bytes, as with bytes, with what it looks like worked
+    // out from T itself, so that it cannot be forgotten or leave a member out: where
+    // every member lies, what kind of number it is and how it is called, also inside
+    // structs and arrays of structs in it. Whatever of it changes without a new
+    // version is LoadError::ComponentMismatch: two members that change places, a float
+    // that becomes an int, also a member that is only renamed. What takes it further
+    // is a new version, with the old type kept for Rules::migrate or migrateByName.
+    // What members mean is not seen.
+    //
+    // For a plain struct: an aggregate of standard layout, public members and no base
+    // class with members of its own. Another one goes through bytes and Rules::layout.
+    // A struct without members has nothing to check. Rules work as for bytes.
+    template<typename T>
+    Rules<T> reflect(std::string name, uint32_t version) {
+      static_assert(internal::isReflectable<T> || std::is_empty_v<T>,
+                    "sc::ecs: reflect is for an aggregate of standard layout; use bytes and Rules::layout");
+      Rules<T> rules = bytes<T>(std::move(name), version);
+      if constexpr (!std::is_empty_v<T>) {
+        rules.m_entry.layoutHash = internal::reflectHash<T>();
+      }
+      return rules;
     }
 
     // T goes into a save through the functions: write(const T &, SaveWriter &)
@@ -2804,9 +3108,20 @@ namespace sc::ecs {
             if (found == entry->migrations.end()) {
               return Failed{std::in_place, LoadError::ComponentMismatch, name};
             }
+            if (layoutHash != 0 && found->oldReflectHash != 0 && layoutHash != found->oldReflectHash &&
+                layoutHash != found->oldPlainHash && !std::ranges::contains(entry->acceptedHashes, layoutHash)) {
+              LoadFailure failure{LoadError::ComponentMismatch, name};
+              failure.savedHash = layoutHash;
+              failure.expectedHash = found->oldReflectHash;
+              return Failed{std::move(failure)};
+            }
             migration = &*found;
-          } else if (entry->layoutHash != 0 && layoutHash != 0 && entry->layoutHash != layoutHash) {
-            return Failed{std::in_place, LoadError::ComponentMismatch, name};
+          } else if (entry->layoutHash != 0 && layoutHash != 0 && entry->layoutHash != layoutHash &&
+                     !std::ranges::contains(entry->acceptedHashes, layoutHash)) {
+            LoadFailure failure{LoadError::ComponentMismatch, name};
+            failure.savedHash = layoutHash;
+            failure.expectedHash = entry->layoutHash;
+            return Failed{std::move(failure)};
           }
         }
         table.push_back({.entry = entry,
