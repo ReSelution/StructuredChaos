@@ -3279,3 +3279,110 @@ TEST_CASE("a schema refuses an alias of a name in use", "[ecs][save]") {
   CHECK_THROWS_AS(schema.bytes<Health>("test/old", 1), std::logic_error);
   CHECK_THROWS_AS(schema.dropOnLoad("test/old"), std::logic_error);
 }
+
+TEST_CASE("readSaveBlock of a path reads what it needs of the file", "[ecs][save]") {
+  sc::threading::init();
+  const SaveDir directory;
+  const std::filesystem::path path = directory.path / "world.sav";
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  schema.block("test/first", 1, [](sc::ecs::SaveWriter &writer) { writer.put<uint32_t>(1); });
+  schema.block("test/preview", 4, [](sc::ecs::SaveWriter &writer) { writer.putString("a picture"); });
+  World from;
+  for (uint32_t i = 0; i < 3 * PAGE_SIZE; ++i) {
+    from.emplace<Position>(from.create(), static_cast<float>(i), 1.0f);
+  }
+  WorldSaver saver{schema, sc::io::noneCodec()};
+  REQUIRE(saver.snapshot(from));
+  REQUIRE(saver.writeFile(path).has_value());
+  std::vector<std::byte> image = fileBytes(path);
+  sc::ecs::internal::SaveHeader header{};
+  std::memcpy(&header, image.data(), sizeof(header));
+  const auto rewrite = [&] {
+    std::ofstream file{path, std::ios::binary};
+    file.write(reinterpret_cast<const char *>(image.data()), static_cast<std::streamsize>(image.size()));
+  };
+  std::string text;
+  uint32_t version = 0;
+  const auto preview = [&](sc::ecs::SaveReader &reader) {
+    version = reader.version();
+    text = reader.getString();
+  };
+
+  SECTION("behind another, with its version") {
+    const auto found = sc::ecs::readSaveBlock(path, "test/preview", preview);
+    REQUIRE(found.has_value());
+    CHECK(*found);
+    CHECK(text == "a picture");
+    CHECK(version == 4);
+  }
+  SECTION("none of the name") {
+    const auto found = sc::ecs::readSaveBlock(path, "test/none", preview);
+    REQUIRE(found.has_value());
+    CHECK_FALSE(*found);
+  }
+  SECTION("all of it or an error") {
+    const auto found = sc::ecs::readSaveBlock(path, "test/preview", [](sc::ecs::SaveReader &) {});
+    CHECK(found.error() == LoadError::Damaged);
+    CHECK(found.error().name == "test/preview");
+    CHECK(found.error().unread != 0);
+  }
+  SECTION("what lies in front of and behind the blocks is not looked at") {
+    image[static_cast<size_t>(header.headerBytes)] ^= std::byte{1};
+    image.back() ^= std::byte{1};
+    rewrite();
+    CHECK(sc::ecs::readSaveBlock(path, "test/preview", preview).has_value());
+    CHECK(text == "a picture");
+  }
+  SECTION("a damaged header") {
+    image[offsetof(sc::ecs::internal::SaveHeader, metaRaw)] ^= std::byte{1};
+    rewrite();
+    CHECK(sc::ecs::readSaveBlock(path, "test/preview", preview).error() == LoadError::Damaged);
+  }
+  SECTION("a damaged head on the way") {
+    image[static_cast<size_t>(header.blocksOffset) + sizeof(sc::ecs::internal::BlockHead)] ^= std::byte{1};
+    rewrite();
+    CHECK(sc::ecs::readSaveBlock(path, "test/preview", preview).error() == LoadError::Damaged);
+  }
+  SECTION("a damaged block") {
+    image[static_cast<size_t>(header.metaOffset) - 1] ^= std::byte{1};
+    rewrite();
+    CHECK(sc::ecs::readSaveBlock(path, "test/preview", preview).error() == LoadError::Damaged);
+  }
+  SECTION("a file cut off") {
+    image.resize(image.size() - 1);
+    rewrite();
+    CHECK(sc::ecs::readSaveBlock(path, "test/preview", preview).error() == LoadError::Damaged);
+  }
+  SECTION("too short to be a save") {
+    image.resize(8);
+    rewrite();
+    CHECK(sc::ecs::readSaveBlock(path, "test/preview", preview).error() == LoadError::NotASave);
+  }
+  SECTION("not a save") {
+    std::ranges::fill(image, std::byte{9});
+    rewrite();
+    CHECK(sc::ecs::readSaveBlock(path, "test/preview", preview).error() == LoadError::NotASave);
+  }
+  SECTION("no such file") {
+    CHECK(sc::ecs::readSaveBlock(directory.path / "none.sav", "test/preview", preview).error() ==
+          LoadError::CannotRead);
+  }
+}
+
+TEST_CASE("readSaveBlock of a path passes over a longer header", "[ecs][save]") {
+  sc::threading::init();
+  const SaveDir directory;
+  const std::filesystem::path path = directory.path / "world.sav";
+  ForgedSave forged;
+  forged.headerExtra.assign(40, std::byte{0x5a});
+  const std::vector<std::byte> image = forged.image();
+  {
+    std::ofstream file{path, std::ios::binary};
+    file.write(reinterpret_cast<const char *>(image.data()), static_cast<std::streamsize>(image.size()));
+  }
+  const auto found = sc::ecs::readSaveBlock(path, "test/none", [](sc::ecs::SaveReader &) {});
+  REQUIRE(found.has_value());
+  CHECK_FALSE(*found);
+}
+

@@ -10,6 +10,7 @@
 #include <exception>
 #include <expected>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -102,6 +103,8 @@ namespace sc::ecs {
     // A component of another version or size than the schema has.
     ComponentMismatch,
     OutOfMemory,
+    // The file could not be opened or read: readSaveBlock of a path.
+    CannotRead,
   };
 
   // Why loadWorld gave up, and of what, if it was one thing.
@@ -2257,19 +2260,21 @@ namespace sc::ecs {
 
 namespace sc::ecs::internal {
 
-  // What only needs the header. A save is input from outside, so whatever else
-  // is read from it is checked against this first.
-  [[nodiscard]] inline std::expected<SaveHeader, LoadError> readSaveHeader(std::span<const std::byte> image) {
+  // What only needs the header, given it from the start of a save of that size. A
+  // save is input from outside, so whatever else is read from it is checked
+  // against this first.
+  [[nodiscard]] inline std::expected<SaveHeader, LoadError> checkSaveHeader(std::span<const std::byte> start,
+                                                                            uint64_t fileBytes) {
     SaveHeader header{};
-    if (image.size() < sizeof(header)) {
+    if (start.size() < sizeof(header)) {
       return std::unexpected(LoadError::NotASave);
     }
-    std::memcpy(&header, image.data(), sizeof(header));
+    std::memcpy(&header, start.data(), sizeof(header));
     if (header.magic != SAVE_MAGIC) {
       return std::unexpected(LoadError::NotASave);
     }
-    if (header.headerBytes < sizeof(header) || header.headerBytes > image.size() ||
-        hashOf(image.subspan(HEADER_HASHED_FROM, static_cast<size_t>(header.headerBytes) - HEADER_HASHED_FROM)) !=
+    if (header.headerBytes < sizeof(header) || header.headerBytes > start.size() ||
+        hashOf(start.subspan(HEADER_HASHED_FROM, static_cast<size_t>(header.headerBytes) - HEADER_HASHED_FROM)) !=
             header.headerHash) {
       return std::unexpected(LoadError::Damaged);
     }
@@ -2278,13 +2283,22 @@ namespace sc::ecs::internal {
       return std::unexpected(LoadError::WrongFormat);
     }
     // Header, frames, blocks, meta block, in this order and nothing behind.
-    if (header.fileBytes != image.size() || header.metaOffset < header.headerBytes ||
-        header.metaOffset > image.size() || header.metaPacked != image.size() - header.metaOffset ||
-        header.metaRaw > MAX_META_BYTES || header.blocksOffset < header.headerBytes ||
-        header.blocksOffset > header.metaOffset || header.blocksBytes != header.metaOffset - header.blocksOffset) {
+    if (header.fileBytes != fileBytes || header.metaOffset < header.headerBytes || header.metaOffset > fileBytes ||
+        header.metaPacked != fileBytes - header.metaOffset || header.metaRaw > MAX_META_BYTES ||
+        header.blocksOffset < header.headerBytes || header.blocksOffset > header.metaOffset ||
+        header.blocksBytes != header.metaOffset - header.blocksOffset) {
       return std::unexpected(LoadError::Damaged);
     }
     return header;
+  }
+
+  [[nodiscard]] inline std::expected<SaveHeader, LoadError> readSaveHeader(std::span<const std::byte> image) {
+    return checkSaveHeader(image, image.size());
+  }
+
+  // Whether what a head says fits the bytes behind it, the name and what is packed.
+  [[nodiscard]] inline bool blockHeadFits(const BlockHead &head, uint64_t room) noexcept {
+    return head.nameBytes <= room && head.packed <= room - head.nameBytes && head.raw <= MAX_BLOCK_BYTES;
   }
 
   struct BlockPlace {
@@ -2305,8 +2319,7 @@ namespace sc::ecs::internal {
         return false;
       }
       std::memcpy(&head, left.data(), sizeof(head));
-      const size_t room = left.size() - sizeof(head);
-      if (head.nameBytes > room || head.packed > room - head.nameBytes || head.raw > MAX_BLOCK_BYTES) {
+      if (!blockHeadFits(head, left.size() - sizeof(head))) {
         return false;
       }
       const auto nameBytes = static_cast<size_t>(head.nameBytes);
@@ -2402,6 +2415,96 @@ namespace sc::ecs {
         return std::unexpected(std::move(done.error()));
       }
       return true;
+    } catch (const std::bad_alloc &) {
+      return std::unexpected(LoadFailure{LoadError::OutOfMemory, std::string{name}});
+    }
+  }
+
+  // The same from a file, for the menu of saves: reads the header and the heads of
+  // the blocks up to this one, and this one, and jumps over everything else, so
+  // what it takes does not grow with the world. The file is not checked behind
+  // that, apart from its size. It blocks: on the background lane, not in a frame.
+  template<typename Read>
+  [[nodiscard]] std::expected<bool, LoadFailure>
+  readSaveBlock(const std::filesystem::path &path, std::string_view name, Read read,
+                std::span<const io::Codec *const> codecs = io::builtInCodecs()) {
+    static_assert(std::is_invocable_v<Read &, SaveReader &>);
+    std::error_code error;
+    const uint64_t fileBytes = std::filesystem::file_size(path, error);
+    std::ifstream file{path, std::ios::binary};
+    if (error || !file) {
+      return std::unexpected(LoadFailure{LoadError::CannotRead});
+    }
+    const auto readAt = [&](uint64_t offset, std::span<std::byte> to) {
+      file.clear();
+      file.seekg(static_cast<std::streamoff>(offset));
+      file.read(reinterpret_cast<char *>(to.data()), static_cast<std::streamsize>(to.size()));
+      return file.good();
+    };
+    try {
+      std::vector<std::byte> bytes(sizeof(internal::SaveHeader));
+      if (fileBytes < bytes.size()) {
+        return std::unexpected(LoadFailure{LoadError::NotASave});
+      }
+      if (!readAt(0, bytes)) {
+        return std::unexpected(LoadFailure{LoadError::CannotRead});
+      }
+      internal::SaveHeader start{};
+      std::memcpy(&start, bytes.data(), sizeof(start));
+      // Longer than known, by what the file has at most: checked in checkSaveHeader.
+      if (start.magic == internal::SAVE_MAGIC && start.headerBytes > bytes.size() && start.headerBytes <= fileBytes) {
+        bytes.resize(static_cast<size_t>(start.headerBytes));
+        if (!readAt(0, bytes)) {
+          return std::unexpected(LoadFailure{LoadError::CannotRead});
+        }
+      }
+      const auto header = internal::checkSaveHeader(bytes, fileBytes);
+      if (!header) {
+        return std::unexpected(LoadFailure{header.error()});
+      }
+
+      uint64_t at = header->blocksOffset;
+      const uint64_t end = at + header->blocksBytes;
+      std::vector<std::byte> head;
+      while (at != end) {
+        internal::BlockHead fixed{};
+        if (end - at < sizeof(fixed)) {
+          return std::unexpected(LoadFailure{LoadError::Damaged});
+        }
+        const std::span<std::byte> fixedBytes{reinterpret_cast<std::byte *>(&fixed), sizeof(fixed)};
+        if (!readAt(at, fixedBytes)) {
+          return std::unexpected(LoadFailure{LoadError::CannotRead});
+        }
+        const uint64_t room = end - at - sizeof(fixed);
+        if (!internal::blockHeadFits(fixed, room)) {
+          return std::unexpected(LoadFailure{LoadError::Damaged});
+        }
+        const auto nameBytes = static_cast<size_t>(fixed.nameBytes);
+        head.resize(sizeof(fixed) + nameBytes);
+        std::memcpy(head.data(), &fixed, sizeof(fixed));
+        if (!readAt(at + sizeof(fixed), std::span{head}.subspan(sizeof(fixed)))) {
+          return std::unexpected(LoadFailure{LoadError::CannotRead});
+        }
+        if (internal::hashOf(std::span{head}.subspan(internal::BLOCK_HASHED_FROM)) != fixed.headHash) {
+          return std::unexpected(LoadFailure{LoadError::Damaged});
+        }
+        const std::string_view found{reinterpret_cast<const char *>(head.data()) + sizeof(fixed), nameBytes};
+        const uint64_t dataAt = at + sizeof(fixed) + nameBytes;
+        if (found == name) {
+          std::vector<std::byte> packed(static_cast<size_t>(fixed.packed));
+          if (!readAt(dataAt, packed)) {
+            return std::unexpected(LoadFailure{LoadError::CannotRead});
+          }
+          if (auto done = internal::BlockAccess::read(
+                  internal::BlockPlace{.name = found, .head = fixed, .packed = packed}, codecs, read);
+              !done) {
+            return std::unexpected(std::move(done.error()));
+          }
+          return true;
+        }
+        at = dataAt + fixed.packed;
+      }
+      return false;
     } catch (const std::bad_alloc &) {
       return std::unexpected(LoadFailure{LoadError::OutOfMemory, std::string{name}});
     }
