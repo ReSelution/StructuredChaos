@@ -3181,3 +3181,101 @@ TEST_CASE("a save of format 1 keeps loading", "[ecs][save]") {
   CHECK(world.valid(next));
 }
 
+TEST_CASE("an alias takes the old name of a save", "[ecs][save]") {
+  sc::threading::init();
+  const auto write = [](sc::ecs::SaveWriter &writer) { writer.put<uint8_t>(5); };
+  SaveSchema old;
+  old.bytes<Position>("old/position", 1);
+  old.bytes<Health>("old/custom", 1);
+  old.global<GameClock>("old/clock", 1);
+  old.set<Position, Health>("old/unit");
+  old.block("old/block", 1, write);
+  World from;
+  const Entity unit = from.create<Position, Health>();
+  from.emplace<Position>(unit, 3.0f, 4.0f);
+  from.emplace<Health>(unit, 9);
+  from.setGlobal<GameClock>(7.0);
+  const std::vector<std::byte> image = save(from, old);
+
+  SaveSchema now;
+  now.bytes<Position>("new/position", 1);
+  now.bytes<Health>("new/custom", 1);
+  now.global<GameClock>("new/clock", 1);
+  now.set<Position, Health>("new/unit");
+  int blockValue = 0;
+  now.block("new/block", 1, write, [&](sc::ecs::SaveReader &reader) { blockValue = reader.get<uint8_t>(); });
+  World to;
+
+  SECTION("without one, the old name is unknown") {
+    const auto loaded = loadWorld(to, now, image);
+    CHECK(loaded.error() == LoadError::UnknownComponent);
+    CHECK(loaded.error().name == "old/position");
+  }
+  SECTION("with one, all of it comes back") {
+    now.alias("old/position", "new/position");
+    now.alias("old/custom", "new/custom");
+    now.alias("old/clock", "new/clock");
+    now.alias("old/unit", "new/unit");
+    now.alias("old/block", "new/block");
+    const auto loaded = loadWorld(to, now, image);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->unusedBlocks.empty());
+    CHECK(loaded->missingBlocks.empty());
+    CHECK(std::as_const(to).get<Position>(unit).x == 3.0f);
+    CHECK(std::as_const(to).get<Health>(unit).value == 9);
+    CHECK(to.global<GameClock>().seconds == 7.0);
+    CHECK(blockValue == 5);
+    CHECK(sc::ecs::indexOf(to.create<Position, Health>()) >> sc::ecs::PAGE_BITS == sc::ecs::indexOf(unit) >> sc::ecs::PAGE_BITS);
+    // Saved again, it holds the new names.
+    World again;
+    SaveSchema plain;
+    plain.bytes<Position>("new/position", 1);
+    plain.bytes<Health>("new/custom", 1);
+    plain.global<GameClock>("new/clock", 1);
+    plain.set<Position, Health>("new/unit");
+    plain.block("new/block", 1, write);
+    CHECK(loadWorld(again, plain, save(to, now)).has_value());
+  }
+  SECTION("what a name leads to may be dropped") {
+    now.alias("old/position", "gone/position");
+    now.alias("old/custom", "new/custom");
+    now.alias("old/clock", "new/clock");
+    now.dropOnLoad("gone/position");
+    CHECK(loadWorld(to, now, image).has_value());
+    CHECK_FALSE(to.contains<Position>(unit));
+  }
+}
+
+TEST_CASE("a save with a name and its alias for one component is damaged", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema both;
+  both.bytes<Position>("test/old", 1);
+  both.bytes<OldPosition>("test/new", 1);
+  World from;
+  const Entity entity = from.create();
+  from.emplace<Position>(entity, 1.0f, 1.0f);
+  from.emplace<OldPosition>(entity, 2.0f, 2.0f);
+  SaveSchema now;
+  now.bytes<Position>("test/new", 1);
+  now.alias("test/old", "test/new");
+  World to;
+  const auto loaded = loadWorld(to, now, save(from, both));
+  CHECK(loaded.error() == LoadError::Damaged);
+}
+
+TEST_CASE("a schema refuses an alias of a name in use", "[ecs][save]") {
+  SaveSchema schema;
+  schema.bytes<Position>("test/position", 1);
+  schema.dropOnLoad("test/dropped");
+  schema.alias("test/old", "test/position");
+  CHECK_NOTHROW(schema.alias("test/older", "test/position"));
+  CHECK_THROWS_AS(schema.alias("test/position", "test/other"), std::logic_error);
+  CHECK_THROWS_AS(schema.alias("test/dropped", "test/position"), std::logic_error);
+  CHECK_THROWS_AS(schema.alias("test/old", "test/position"), std::logic_error);
+  CHECK_THROWS_AS(schema.alias("test/a", "test/a"), std::logic_error);
+  CHECK_THROWS_AS(schema.alias("", "test/position"), std::logic_error);
+  CHECK_THROWS_AS(schema.alias("test/b", "test/old"), std::logic_error);
+  CHECK_THROWS_AS(schema.alias("test/position2", ""), std::logic_error);
+  CHECK_THROWS_AS(schema.bytes<Health>("test/old", 1), std::logic_error);
+  CHECK_THROWS_AS(schema.dropOnLoad("test/old"), std::logic_error);
+}

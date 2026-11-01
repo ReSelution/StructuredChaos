@@ -1151,6 +1151,22 @@ namespace sc::ecs {
       m_skippedGlobals.push_back(index);
     }
 
+    // What a save calls oldName is what this schema calls newName now, a component,
+    // global value, set or block: so a name can change after all, with old saves
+    // still loading. Several old names may lead to one. A save holding both names
+    // for one component is damaged. Name the last one directly: an alias of an
+    // alias is refused. Not for readSaveBlock, which knows no schema.
+    void alias(std::string oldName, std::string newName) {
+      if (oldName.empty() || newName.empty() || oldName == newName || hasName(oldName) ||
+          m_dropped.contains(oldName) || m_aliases.contains(newName)) {
+        throw std::logic_error("sc::ecs: an alias of a name in use");
+      }
+      if (std::ranges::any_of(m_aliases, [&](const auto &each) { return each.second == oldName; })) {
+        throw std::logic_error("sc::ecs: an alias of an alias");
+      }
+      m_aliases.emplace(std::move(oldName), std::move(newName));
+    }
+
     // A component of this name in a save is left out when it is loaded, so
     // that a type may leave the game without making old saves useless. The
     // same for a global value, and a block is then not reported as unused.
@@ -1272,8 +1288,15 @@ namespace sc::ecs {
       };
     }
 
+    // What this schema calls a name of a save.
+    [[nodiscard]] const std::string &currentName(const std::string &name) const {
+      const auto found = m_aliases.find(name);
+      return found != m_aliases.end() ? found->second : name;
+    }
+
     [[nodiscard]] bool hasName(std::string_view name) const {
-      return findGlobal(name) != nullptr || std::ranges::contains(m_sets, name, &NamedSet::name) ||
+      return std::ranges::any_of(m_aliases, [&](const auto &each) { return each.first == name; }) ||
+             findGlobal(name) != nullptr || std::ranges::contains(m_sets, name, &NamedSet::name) ||
              std::ranges::contains(m_blocks, name, &internal::SavedBlock::name) ||
              std::ranges::any_of(m_entries, [&](const auto &each) { return each->name == name; });
     }
@@ -1296,6 +1319,7 @@ namespace sc::ecs {
     std::vector<NamedSet> m_sets;
     std::vector<internal::SavedBlock> m_blocks;
     ankerl::unordered_dense::set<std::string> m_dropped;
+    ankerl::unordered_dense::map<std::string, std::string> m_aliases;
   };
 
   // How much of a world a snapshot copies.
@@ -2504,9 +2528,14 @@ namespace sc::ecs {
             !reader.get(valueBytes) || !reader.get(layoutHash) || kind > internal::KIND_CUSTOM) {
           return Failed{LoadError::Damaged};
         }
-        const internal::SavedColumn *const entry = schema.findName(name);
-        if (entry == nullptr && !schema.m_dropped.contains(name)) {
+        const std::string &current = schema.currentName(name);
+        const internal::SavedColumn *const entry = schema.findName(current);
+        if (entry == nullptr && !schema.m_dropped.contains(current)) {
           return Failed{std::in_place, LoadError::UnknownComponent, name};
+        }
+        // Its pages would be loaded twice: one name and an alias of it, or forged.
+        if (entry != nullptr && std::ranges::contains(table, entry, &TableItem::entry)) {
+          return Failed{std::in_place, LoadError::Damaged, name};
         }
         const internal::Migration *migration = nullptr;
         if (entry != nullptr) {
@@ -2685,9 +2714,10 @@ namespace sc::ecs {
             !reader.get(rawBytes) || !reader.getBytes(raw, rawBytes)) {
           return Failed{LoadError::Damaged};
         }
-        const internal::SavedGlobal *const global = schema.findGlobal(name);
+        const std::string &current = schema.currentName(name);
+        const internal::SavedGlobal *const global = schema.findGlobal(current);
         if (global == nullptr) {
-          if (!schema.m_dropped.contains(name)) {
+          if (!schema.m_dropped.contains(current)) {
             return Failed{std::in_place, LoadError::UnknownComponent, name};
           }
           continue;
@@ -2734,7 +2764,7 @@ namespace sc::ecs {
         if (found == state.areas.end() || found->number != area || area < internal::EntityAllocator::FIRST_AREA) {
           return Failed{std::in_place, LoadError::Damaged, name};
         }
-        const auto set = std::ranges::find(schema.m_sets, name, &SaveSchema::NamedSet::name);
+        const auto set = std::ranges::find(schema.m_sets, schema.currentName(name), &SaveSchema::NamedSet::name);
         if (set == schema.m_sets.end()) {
           continue;
         }
@@ -2893,7 +2923,8 @@ namespace sc::ecs {
       std::vector<const internal::SavedBlock *> blocksSeen;
       LoadReport report;
       const bool whole = internal::eachBlock(image, header, [&](const internal::BlockPlace &block) {
-        const std::string current{block.name};
+        const std::string saved{block.name};
+        const std::string &current = schema.currentName(saved);
         const auto known = std::ranges::find(schema.m_blocks, current, &internal::SavedBlock::name);
         if (known == schema.m_blocks.end()) {
           if (!schema.m_dropped.contains(current)) {
