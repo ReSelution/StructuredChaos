@@ -12,6 +12,7 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
+#include <type_traits>
 #include <fstream>
 #include <latch>
 #include <new>
@@ -3867,5 +3868,91 @@ TEST_CASE("nothing is written that could not be loaded", "[ecs][save]") {
   using sc::ecs::internal::MAX_CUSTOM_FRAME_BYTES;
   CHECK_NOTHROW(checkSavedBytes(MAX_CUSTOM_FRAME_BYTES, MAX_CUSTOM_FRAME_BYTES, "test"));
   CHECK_THROWS_AS(checkSavedBytes(MAX_CUSTOM_FRAME_BYTES + 1, MAX_CUSTOM_FRAME_BYTES, "test"), std::length_error);
+}
+
+namespace {
+
+  struct GlobalMixed {
+    float a;
+    int32_t b;
+  };
+  struct GlobalSwapped {
+    int32_t b;
+    float a;
+  };
+  struct GlobalFloats {
+    float x;
+    float y;
+  };
+  struct GlobalFloatsSwapped {
+    float y;
+    float x;
+  };
+
+} // namespace
+
+TEST_CASE("a global value is checked as reflect does", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema before;
+  before.global<GlobalFloats>("test/global", 1);
+  World from;
+  from.setGlobal<GlobalFloats>(1.0f, 2.0f);
+  const std::vector<std::byte> image = save(from, before);
+  World to;
+
+  SECTION("the same loads") {
+    REQUIRE(loadWorld(to, before, image).has_value());
+    CHECK(to.global<GlobalFloats>().y == 2.0f);
+  }
+  SECTION("members of one kind that changed places") {
+    SaveSchema now;
+    now.global<GlobalFloatsSwapped>("test/global", 1);
+    const auto loaded = loadWorld(to, now, image);
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().name == "test/global");
+    CHECK(loaded.error().savedHash == sc::ecs::internal::reflectHash<GlobalFloats>());
+    CHECK(loaded.error().expectedHash == sc::ecs::internal::reflectHash<GlobalFloatsSwapped>());
+  }
+  SECTION("members of different kinds") {
+    SaveSchema mixed;
+    mixed.global<GlobalMixed>("test/mixed", 1);
+    World source;
+    source.setGlobal<GlobalMixed>(1.0f, 2);
+    SaveSchema now;
+    now.global<GlobalSwapped>("test/mixed", 1);
+    CHECK(loadWorld(to, now, save(source, mixed)).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("what is accepted loads") {
+    SaveSchema now;
+    now.global<GlobalFloatsSwapped>("test/global", 1);
+    now.acceptGlobalHash("test/global", sc::ecs::internal::reflectHash<GlobalFloats>());
+    REQUIRE(loadWorld(to, now, image).has_value());
+    CHECK(to.global<GlobalFloatsSwapped>().y == 1.0f);
+  }
+  SECTION("acceptGlobalHash wants one that is there, as bytes") {
+    SaveSchema now;
+    CHECK_THROWS_AS(now.acceptGlobalHash("test/none", 1), std::logic_error);
+    now.global<std::string>(
+        "test/text", 1, [](const std::string &, sc::ecs::SaveWriter &) {},
+        [](sc::ecs::SaveReader &) { return std::string{}; });
+    CHECK_THROWS_AS(now.acceptGlobalHash("test/text", 1), std::logic_error);
+  }
+  SECTION("under an alias as well") {
+    SaveSchema now;
+    now.global<GlobalFloatsSwapped>("test/new", 1);
+    now.alias("test/global", "test/new");
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+  }
+  SECTION("functions read what they read") {
+    SaveSchema now;
+    now.global<GlobalFloatsSwapped>(
+        "test/global", 1, [](const GlobalFloatsSwapped &, sc::ecs::SaveWriter &) {},
+        [](sc::ecs::SaveReader &reader) {
+          const auto old = reader.get<GlobalFloats>();
+          return GlobalFloatsSwapped{.y = old.y, .x = old.x};
+        });
+    REQUIRE(loadWorld(to, now, image).has_value());
+    CHECK(to.global<GlobalFloatsSwapped>().y == 2.0f);
+  }
 }
 

@@ -291,8 +291,11 @@ namespace sc::ecs::internal {
   inline constexpr uint32_t SECTION_FRAMES = 3;
   inline constexpr uint32_t SECTION_GLOBALS = 4;
   inline constexpr uint32_t SECTION_SETS = 5;
+  // What global values saved as bytes look like, by name, see SaveSchema::global.
+  // Not required: a build that does not know it checks less and loads the same.
+  inline constexpr uint32_t SECTION_GLOBAL_LAYOUTS = 6;
   inline constexpr uint32_t SECTION_REQUIRED = 1;
-  inline constexpr size_t SECTION_COUNT = 5;
+  inline constexpr size_t SECTION_COUNT = 6;
   // What a save may hold apart from components at most: no state of an
   // allocator comes near it, and a larger number is damage.
   inline constexpr uint64_t MAX_META_BYTES = uint64_t{64} << 30;
@@ -1068,6 +1071,10 @@ namespace sc::ecs::internal {
     // Saved as its bytes, of so many; 0 goes through the functions of its
     // own, which read older versions.
     uint64_t valueBytes = 0;
+    // Of a plain struct saved as bytes, see reflectHash; 0 for another one.
+    uint64_t layoutHash = 0;
+    // Of SaveSchema::acceptGlobalHash.
+    std::vector<uint64_t> acceptedHashes;
   };
 
   // A block of SaveSchema::block.
@@ -1422,7 +1429,10 @@ namespace sc::ecs {
     // world has it, or the value it had is assigned; if the save has none, the
     // world keeps what it has. A handle in it is invalid after loading if its
     // entity was left out. Another version or size is LoadError::ComponentMismatch:
-    // the form with functions reads older ones.
+    // the form with functions reads older ones. A plain struct is checked as by
+    // reflect, so also two members that change places or a rename are that, and a
+    // pointer in it does not compile. A save from before that says nothing, and is
+    // not checked.
     template<typename T>
     void global(std::string name, uint32_t version) {
       static_assert(std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T>,
@@ -1430,6 +1440,18 @@ namespace sc::ecs {
       addGlobal<T>(
           std::move(name), version, sizeof(T), [](const T &value, SaveWriter &writer) { writer.put(value); },
           [](SaveReader &reader) { return reader.get<T>(); });
+      if constexpr (internal::isReflectable<T>) {
+        m_globals.back()->layoutHash = internal::reflectHash<T>();
+      }
+    }
+
+    // Rules::acceptHash for a global value the schema names already.
+    void acceptGlobalHash(std::string_view name, uint64_t hash) {
+      const auto found = std::ranges::find_if(m_globals, [&](const auto &each) { return each->name == name; });
+      if (found == m_globals.end() || (*found)->valueBytes == 0) {
+        throw std::logic_error("sc::ecs: acceptGlobalHash of what is no global value saved as bytes");
+      }
+      (*found)->acceptedHashes.push_back(hash);
     }
 
     // The same through functions, as custom, except that read runs on the
@@ -2200,9 +2222,9 @@ namespace sc::ecs {
       std::vector<std::byte> meta;
       meta.reserve(metaBytesAtMost());
       internal::MetaWriter writer{meta};
-      const auto section = [&](uint32_t id, auto &&body) {
+      const auto section = [&](uint32_t id, auto &&body, uint32_t flags = internal::SECTION_REQUIRED) {
         writer.put<uint32_t>(id);
-        writer.put<uint32_t>(internal::SECTION_REQUIRED);
+        writer.put<uint32_t>(flags);
         const size_t sizeAt = meta.size();
         writer.put<uint64_t>(0);
         body();
@@ -2229,6 +2251,8 @@ namespace sc::ecs {
       });
       section(internal::SECTION_GLOBALS, [&] { writeGlobals(writer); });
       section(internal::SECTION_SETS, [&] { writeSets(writer); });
+      section(internal::SECTION_GLOBAL_LAYOUTS, [&] { writeGlobalLayouts(writer); }, 0);
+      internal::checkSavedBytes(meta.size(), internal::MAX_META_BYTES, "what a save holds apart from components");
 
       const size_t metaOffset = at;
       size_t metaPacked = m_codec.pack(meta, out.subspan(at));
@@ -2459,7 +2483,7 @@ namespace sc::ecs {
           bytes += m_copies[i].size() * (FRAME_BYTES + sizeof(internal::PageMask));
         }
       }
-      bytes += sizeof(uint64_t) * 2;
+      bytes += sizeof(uint64_t) * 3;
       for (const SaveSchema::NamedSet &set: m_schema.m_sets) {
         bytes += sizeof(uint64_t) + sizeof(uint32_t) + set.name.size();
       }
@@ -2467,6 +2491,7 @@ namespace sc::ecs {
         // A list only gets shorter on the way.
         bytes += (sizeof(uint64_t) * 2) + sizeof(uint32_t) + m_schema.m_globals[i]->name.size() +
                  m_globalCopies[i].page.blob.size();
+        bytes += (sizeof(uint64_t) * 2) + m_schema.m_globals[i]->name.size();
       }
       return bytes;
     }
@@ -2525,6 +2550,22 @@ namespace sc::ecs {
           writer.put<uint64_t>(name.size());
           writer.putBytes(std::as_bytes(std::span{name}));
           writer.put<uint32_t>(m_setAreas[i]);
+        }
+      }
+    }
+
+    void writeGlobalLayouts(internal::MetaWriter &writer) const {
+      uint64_t count = 0;
+      for (size_t i = 0; i < m_globalCopies.size(); ++i) {
+        count += m_globalCopies[i].held && m_schema.m_globals[i]->layoutHash != 0 ? 1 : 0;
+      }
+      writer.put<uint64_t>(count);
+      for (size_t i = 0; i < m_globalCopies.size(); ++i) {
+        const internal::SavedGlobal &global = *m_schema.m_globals[i];
+        if (m_globalCopies[i].held && global.layoutHash != 0) {
+          writer.put<uint64_t>(global.name.size());
+          writer.putBytes(std::as_bytes(std::span{global.name}));
+          writer.put<uint64_t>(global.layoutHash);
         }
       }
     }
@@ -3272,6 +3313,28 @@ namespace sc::ecs {
       }
       reader = internal::MetaReader{sections[internal::SECTION_GLOBALS].value_or(std::span<const std::byte>{})};
 
+      // The layouts of a later section first, for the loop below.
+      std::vector<std::pair<std::string, uint64_t>> globalLayouts;
+      if (sections[internal::SECTION_GLOBAL_LAYOUTS]) {
+        internal::MetaReader layouts{*sections[internal::SECTION_GLOBAL_LAYOUTS]};
+        uint64_t count = 0;
+        if (!layouts.get(count)) {
+          return Failed{LoadError::Damaged};
+        }
+        for (uint64_t i = 0; i < count; ++i) {
+          uint64_t nameSize = 0;
+          std::string name;
+          uint64_t hash = 0;
+          if (!layouts.get(nameSize) || !layouts.getString(name, nameSize) || !layouts.get(hash)) {
+            return Failed{LoadError::Damaged};
+          }
+          globalLayouts.emplace_back(std::move(name), hash);
+        }
+        if (!layouts.done()) {
+          return Failed{LoadError::Damaged};
+        }
+      }
+
       uint64_t globalCount = 0;
       if (sections[internal::SECTION_GLOBALS] && !reader.get(globalCount)) {
         return Failed{LoadError::Damaged};
@@ -3302,6 +3365,18 @@ namespace sc::ecs {
         const bool asBytes = global->valueBytes != 0;
         if (version > global->version || (asBytes && (version != global->version || rawBytes != global->valueBytes))) {
           return Failed{std::in_place, LoadError::ComponentMismatch, name};
+        }
+        if (asBytes && global->layoutHash != 0) {
+          const auto layout = std::ranges::find(globalLayouts, name, [](const auto &each) -> const std::string & {
+            return each.first;
+          });
+          if (layout != globalLayouts.end() && layout->second != global->layoutHash &&
+              !std::ranges::contains(global->acceptedHashes, layout->second)) {
+            LoadFailure failure{LoadError::ComponentMismatch, name};
+            failure.savedHash = layout->second;
+            failure.expectedHash = global->layoutHash;
+            return Failed{std::move(failure)};
+          }
         }
         try {
           if (!global->load(world, raw, version)) {
