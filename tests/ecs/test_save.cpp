@@ -21,6 +21,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -4113,5 +4114,272 @@ TEST_CASE("bytes changed behind the checksums neither crash a load nor its world
     // Some of it must have got through, or this tests nothing behind the checksums.
     CHECK(loaded > 0);
     CHECK(loaded < ROUNDS);
+  }
+}
+
+namespace {
+
+  // As a vector of a math library: a constructor, so nothing reflect could look into.
+  class OpaqueVector {
+  public:
+    OpaqueVector() = default;
+    OpaqueVector(float setX, float setY) : x(setX), y(setY) {}
+    float x = 0.0f;
+    float y = 0.0f;
+  };
+  class OpaqueVectorSwapped {
+  public:
+    OpaqueVectorSwapped() = default;
+    float y = 0.0f;
+    float x = 0.0f;
+  };
+  class OpaqueUnnamed {
+  public:
+    OpaqueUnnamed() = default;
+    float x = 0.0f;
+    float y = 0.0f;
+  };
+  struct OpaqueOuter {
+    int32_t count;
+    OpaqueVector position;
+  };
+  struct OpaqueOuterSwapped {
+    int32_t count;
+    OpaqueVectorSwapped position;
+  };
+  struct OpaqueOuterSeen {
+    int32_t count;
+    OpaqueUnnamed position;
+  };
+
+} // namespace
+
+template<>
+struct sc::ecs::ReflectedMembers<OpaqueVector> {
+  static constexpr std::tuple MEMBERS{&OpaqueVector::x, &OpaqueVector::y};
+};
+template<>
+inline constexpr bool sc::ecs::reflectOnlySize<OpaqueUnnamed> = true;
+template<>
+struct sc::ecs::ReflectedMembers<OpaqueVectorSwapped> {
+  static constexpr std::tuple MEMBERS{&OpaqueVectorSwapped::y, &OpaqueVectorSwapped::x};
+};
+
+TEST_CASE("ReflectedMembers says what reflect cannot see into", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema before;
+  before.reflect<OpaqueOuter>("test/opaque", 1);
+  World from;
+  const Entity entity = from.create();
+  from.emplace<OpaqueOuter>(entity, OpaqueOuter{.count = 1, .position = OpaqueVector{2.0f, 3.0f}});
+  const std::vector<std::byte> image = save(from, before);
+  World to;
+
+  SECTION("the same loads") {
+    REQUIRE(loadWorld(to, before, image).has_value());
+    CHECK(std::as_const(to).get<OpaqueOuter>(entity).position.y == 3.0f);
+  }
+  SECTION("its members changing places is seen, and said") {
+    SaveSchema now;
+    now.reflect<OpaqueOuterSwapped>("test/opaque", 1);
+    const auto loaded = loadWorld(to, now, image);
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().detail.contains("position.x: offset 8, in the save 4"));
+  }
+  SECTION("without it only its size is seen") {
+    SaveSchema now;
+    now.reflect<OpaqueOuterSeen>("test/opaque", 1);
+    CHECK(loadWorld(to, now, image).error() == LoadError::ComponentMismatch);
+    SaveSchema first;
+    first.reflect<OpaqueOuterSeen>("test/unseen", 1);
+    World source;
+    source.emplace<OpaqueOuterSeen>(source.create(), OpaqueOuterSeen{});
+    World other;
+    CHECK(loadWorld(other, first, save(source, first)).has_value());
+  }
+  SECTION("as a component itself") {
+    SaveSchema own;
+    own.reflect<OpaqueVector>("test/own", 1);
+    World source;
+    const Entity one = source.create();
+    source.emplace<OpaqueVector>(one, 4.0f, 5.0f);
+    World other;
+    REQUIRE(loadWorld(other, own, save(source, own)).has_value());
+    CHECK(std::as_const(other).get<OpaqueVector>(one).y == 5.0f);
+  }
+}
+
+TEST_CASE("a mismatch says what differs, member by member", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema before;
+  before.reflect<ReflectOuter>("test/reflect", 1);
+  World from;
+  from.emplace<ReflectOuter>(from.create(), ReflectOuter{});
+  const std::vector<std::byte> image = save(from, before);
+  World to;
+
+  SECTION("inside a struct") {
+    SaveSchema now;
+    now.reflect<ReflectOuterChanged>("test/reflect", 1);
+    const auto loaded = loadWorld(to, now, image);
+    REQUIRE(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().detail.contains("inner.a: offset"));
+  }
+  SECTION("of an old type") {
+    SaveSchema older;
+    older.reflect<ReflectBefore>("test/reflect2", 1);
+    World source;
+    source.emplace<ReflectBefore>(source.create(), 1.0f, 2.0f);
+    SaveSchema now;
+    now.reflect<ReflectRenamed>("test/reflect2", 2).migrate<ReflectMixed>(1, [](const ReflectMixed &) {
+      return ReflectRenamed{};
+    });
+    const auto loaded = loadWorld(to, now, save(source, older));
+    REQUIRE(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().detail.contains("a: not in the save"));
+    CHECK(loaded.error().detail.contains("x: only in the save"));
+  }
+  SECTION("of a global value") {
+    SaveSchema first;
+    first.global<GlobalFloats>("test/global", 1);
+    World source;
+    source.setGlobal<GlobalFloats>(1.0f, 2.0f);
+    SaveSchema now;
+    now.global<GlobalFloatsSwapped>("test/global", 1);
+    const auto loaded = loadWorld(to, now, save(source, first));
+    REQUIRE(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().detail.contains("y: offset 0, in the save 4"));
+  }
+}
+
+namespace {
+
+  struct GeneratedInner {
+    std::string label;
+    int32_t value = 0;
+  };
+  struct GeneratedUnit {
+    std::string name;
+    float speed = 0.0f;
+    std::vector<int32_t> items;
+    std::vector<Entity> friends;
+    GeneratedInner inner;
+    std::vector<GeneratedInner> inners;
+    std::array<std::string, 2> pair;
+  };
+  struct GeneratedRenamed {
+    std::string title;
+    float speed = 0.0f;
+    std::vector<int32_t> items;
+    std::vector<Entity> friends;
+    GeneratedInner inner;
+    std::vector<GeneratedInner> inners;
+    std::array<std::string, 2> pair;
+  };
+  struct GeneratedOld {
+    std::string name;
+  };
+  struct GeneratedNow {
+    std::string name;
+    int32_t level = 0;
+  };
+
+} // namespace
+
+TEST_CASE("reflect makes the functions of a struct that is not just bytes", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema schema;
+  schema.reflect<GeneratedUnit>("test/unit", 1);
+  schema.skipEntitiesWith<Temporary>();
+  World from;
+  const Entity entity = from.create();
+  const Entity gone = from.create();
+  from.emplace<Temporary>(gone);
+  from.emplace<GeneratedUnit>(
+      entity, GeneratedUnit{.name = "a name that is too long for a small string",
+                            .speed = 2.5f,
+                            .items = {1, 2, 3},
+                            .friends = {gone, entity},
+                            .inner = {.label = "inner", .value = 7},
+                            .inners = {GeneratedInner{.label = "first", .value = 8}, GeneratedInner{.label = "", .value = 9}},
+                            .pair = {"left", "right"}});
+  const std::vector<std::byte> image = save(from, schema);
+  World to;
+
+  SECTION("all of it comes back, without entities left out") {
+    REQUIRE(loadWorld(to, schema, image).has_value());
+    const GeneratedUnit &unit = std::as_const(to).get<GeneratedUnit>(entity);
+    CHECK(unit.name == "a name that is too long for a small string");
+    CHECK(unit.speed == 2.5f);
+    CHECK(unit.items == std::vector<int32_t>{1, 2, 3});
+    CHECK(unit.friends == std::vector<Entity>{entity});
+    CHECK(unit.inner.label == "inner");
+    CHECK(unit.inners.size() == 2);
+    CHECK(unit.inners[1].value == 9);
+    CHECK(unit.pair[1] == "right");
+  }
+  SECTION("a member renamed without a new version is refused") {
+    SaveSchema now;
+    now.reflect<GeneratedRenamed>("test/unit", 1);
+    now.skipEntitiesWith<Temporary>();
+    const auto loaded = loadWorld(to, now, image);
+    CHECK(loaded.error() == LoadError::ComponentMismatch);
+    CHECK(loaded.error().savedHash != 0);
+  }
+  SECTION("unless it is accepted") {
+    SaveSchema now;
+    auto rules = now.reflect<GeneratedRenamed>("test/unit", 1);
+    now.skipEntitiesWith<Temporary>();
+    World first;
+    const auto refused = loadWorld(first, now, image);
+    rules.acceptHash(refused.error().savedHash);
+    REQUIRE(loadWorld(to, now, image).has_value());
+    CHECK(std::as_const(to).get<GeneratedRenamed>(entity).title.starts_with("a name"));
+  }
+  SECTION("not a size in a damaged save") {
+    SaveSchema forged;
+    forged.custom<GeneratedOld>(
+        "test/forged", 1,
+        [](const GeneratedOld &, sc::ecs::SaveWriter &writer) { writer.put<uint64_t>(uint64_t{1} << 60); },
+        [](sc::ecs::SaveReader &) { return GeneratedOld{}; });
+    World source;
+    source.emplace<GeneratedOld>(source.create());
+    SaveSchema generated;
+    generated.reflect<GeneratedOld>("test/forged", 1).acceptHash(0);
+    World other;
+    CHECK(loadWorld(other, generated, save(source, forged)).error() == LoadError::Damaged);
+  }
+}
+
+TEST_CASE("readOlder reads older versions of what reflect makes functions for", "[ecs][save]") {
+  sc::threading::init();
+  SaveSchema old;
+  old.reflect<GeneratedOld>("test/level", 1);
+  World from;
+  const Entity entity = from.create();
+  from.emplace<GeneratedOld>(entity, GeneratedOld{.name = "old"});
+  const std::vector<std::byte> image = save(from, old);
+  World to;
+
+  SECTION("through its function") {
+    SaveSchema now;
+    now.reflect<GeneratedNow>("test/level", 2).readOlder<GeneratedOld>(1, [](GeneratedOld before) {
+      return GeneratedNow{.name = std::move(before.name), .level = 5};
+    });
+    REQUIRE(loadWorld(to, now, image).has_value());
+    CHECK(std::as_const(to).get<GeneratedNow>(entity).name == "old");
+    CHECK(std::as_const(to).get<GeneratedNow>(entity).level == 5);
+  }
+  SECTION("without one it is damage, naming the component") {
+    SaveSchema now;
+    now.reflect<GeneratedNow>("test/level", 2);
+    const auto loaded = loadWorld(to, now, image);
+    CHECK(loaded.error() == LoadError::Damaged);
+    CHECK(loaded.error().name == "test/level");
+  }
+  SECTION("not for what is just bytes") {
+    SaveSchema now;
+    auto rules = now.reflect<ReflectBefore>("test/bytes", 1);
+    CHECK_THROWS_AS(rules.readOlder<ReflectBefore>(0, [](ReflectBefore value) { return value; }), std::logic_error);
   }
 }

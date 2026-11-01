@@ -124,6 +124,8 @@ namespace sc::ecs {
     // the first is for Rules::acceptHash. 0 for all else.
     uint64_t savedHash = 0;
     uint64_t expectedHash = 0;
+    // What differs, member by member, if the save says what it held: for a person.
+    std::string detail;
     // Of a read function that went wrong: the index of the entity whose component
     // it was reading (indexOf), and how many bytes of its section it left unread,
     // 0 if it read too far or threw. NO_INDEX for all else.
@@ -131,6 +133,22 @@ namespace sc::ecs {
     uint32_t index = NO_INDEX;
     uint64_t unread = 0;
   };
+
+  // Says what a type reflect cannot look into is made of, for one in a library with
+  // constructors, as a vector of a math library. Without it reflect only sees its size.
+  //
+  //   template<> struct sc::ecs::ReflectedMembers<glm::vec3> {
+  //     static constexpr std::tuple MEMBERS{&glm::vec3::x, &glm::vec3::y, &glm::vec3::z};
+  //   };
+  template<typename T>
+  struct ReflectedMembers;
+
+  // True says of such a type that reflect is to see only its size, without the warning
+  // that it does otherwise: for one whose members do not matter here.
+  //
+  //   template<> inline constexpr bool sc::ecs::reflectOnlySize<Handle> = true;
+  template<typename T>
+  inline constexpr bool reflectOnlySize = false;
 
   // What a load that worked found out of step between save and schema, for a game
   // to log or show: no error, as a block may be somebody else's or from before. A
@@ -294,8 +312,11 @@ namespace sc::ecs::internal {
   // What global values saved as bytes look like, by name, see SaveSchema::global.
   // Not required: a build that does not know it checks less and loads the same.
   inline constexpr uint32_t SECTION_GLOBAL_LAYOUTS = 6;
+  // What components and global values of reflect look like, member by member: only
+  // to say what differs when a hash does not fit. Not required either.
+  inline constexpr uint32_t SECTION_LAYOUT_MEMBERS = 7;
   inline constexpr uint32_t SECTION_REQUIRED = 1;
-  inline constexpr size_t SECTION_COUNT = 6;
+  inline constexpr size_t SECTION_COUNT = 7;
   // What a save may hold apart from components at most: no state of an
   // allocator comes near it, and a larger number is damage.
   inline constexpr uint64_t MAX_META_BYTES = uint64_t{64} << 30;
@@ -588,45 +609,288 @@ namespace sc::ecs::internal {
     return std::array<std::string_view, sizeof...(each)>{memberNameIn(spelledAddress<&each>())...};
   }
 
-  // Into hashed the members of T, those of a struct or array of structs in it right
-  // behind it, each with its offset from base and its name.
+  // A member as reflect sees it.
+  struct DescribedMember {
+    // With the structs it lies in, a.b; name is the last part.
+    std::string path;
+    std::string name;
+    uint64_t offset;
+    uint64_t size;
+    uint64_t kind;
+  };
+
   template<typename T>
-  void reflectHashed(std::vector<std::byte> &hashed, uint64_t base) {
-    static constexpr auto NAMES = memberNames<T>();
-    T &object = reflectObject<T>.value;
-    auto &[... each] = object;
-    size_t place = 0;
-    const auto addOne = [&](const auto &member) {
-      using Member = std::remove_cvref_t<decltype(member)>;
-      using Inner = ArrayElementOf<Member>;
-      static_assert(!std::is_pointer_v<Inner> && !std::is_member_pointer_v<Inner>,
-                    "sc::ecs: reflect: a pointer means nothing to a later run; use custom");
-      const uint64_t offset =
-          base + uint64_t{reinterpret_cast<uintptr_t>(&member) - reinterpret_cast<uintptr_t>(&object)};
-      const std::string_view name = NAMES[place++];
-      const std::array<uint64_t, 4> numbers{offset, sizeof(Member), layoutKind<Inner>(), name.size()};
-      const auto bytes = std::as_bytes(std::span{numbers});
-      hashed.insert(hashed.end(), bytes.begin(), bytes.end());
-      const auto text = std::as_bytes(std::span{name});
-      hashed.insert(hashed.end(), text.begin(), text.end());
-      if constexpr (isReflectable<Inner>) {
-        reflectHashed<Inner>(hashed, offset);
-      }
-    };
-    // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): only addresses are taken
-    (addOne(each), ...);
+  concept HasReflectedMembers = requires { ReflectedMembers<T>::MEMBERS; };
+
+  template<typename T>
+  inline constexpr bool canDescribe = isReflectable<T> || HasReflectedMembers<T>;
+
+  // Only called to warn: the compiler names T in what it instantiated this for.
+  template<typename T>
+  [[deprecated("sc::ecs: reflect sees only the size of this member: name its members with ReflectedMembers, or say "
+               "that this is meant with reflectOnlySize")]]
+  constexpr void reflectSeesOnlySize() noexcept {}
+
+  // A struct or class in a component that reflect cannot look into: two of its members
+  // changing places would not be seen, which is not to go without a word.
+  template<typename T>
+  constexpr void warnIfOnlySize() noexcept {
+    if constexpr ((std::is_class_v<T> || std::is_union_v<T>) && !std::is_empty_v<T> && !canDescribe<T> &&
+                  !reflectOnlySize<T>) {
+      reflectSeesOnlySize<T>();
+    }
   }
 
-  // Of SaveSchema::reflect: where the members lie, what kind they are, how they are
-  // called. Part of what a save holds.
   template<typename T>
-  [[nodiscard]] uint64_t reflectHash() {
+  void describeMembers(std::vector<DescribedMember> &members, const std::string &prefix, uint64_t base);
+
+  // One member of an object of T at the address, and what lies inside it.
+  template<typename T, typename Member>
+  void describeMember(std::vector<DescribedMember> &members, const std::string &prefix, uint64_t base, const T &object,
+                      const Member &member, std::string_view name) {
+    using Inner = ArrayElementOf<Member>;
+    static_assert(!std::is_pointer_v<Inner> && !std::is_member_pointer_v<Inner>,
+                  "sc::ecs: reflect: a pointer means nothing to a later run; use custom");
+    warnIfOnlySize<Inner>();
+    const uint64_t offset = base + uint64_t{reinterpret_cast<uintptr_t>(&member) - reinterpret_cast<uintptr_t>(&object)};
+    std::string path = prefix + std::string{name};
+    members.push_back({.path = path,
+                       .name = std::string{name},
+                       .offset = offset,
+                       .size = sizeof(Member),
+                       .kind = layoutKind<Inner>()});
+    if constexpr (canDescribe<Inner>) {
+      describeMembers<Inner>(members, path + ".", offset);
+    }
+  }
+
+  template<auto MEMBER>
+  [[nodiscard]] consteval std::string_view reflectedName() noexcept {
+    return memberNameIn(spelledAddress<MEMBER>());
+  }
+
+  // Into members those of T, those of a struct or array of structs in it right behind
+  // it, each with its offset from base.
+  template<typename T>
+  void describeMembers(std::vector<DescribedMember> &members, const std::string &prefix, uint64_t base) {
+    T &object = reflectObject<T>.value;
+    if constexpr (HasReflectedMembers<T>) {
+      [&]<size_t... Is>(std::index_sequence<Is...>) {
+        (describeMember(members, prefix, base, object, object.*std::get<Is>(ReflectedMembers<T>::MEMBERS),
+                        reflectedName<std::get<Is>(ReflectedMembers<T>::MEMBERS)>()),
+         ...);
+      }(std::make_index_sequence<std::tuple_size_v<std::remove_cvref_t<decltype(ReflectedMembers<T>::MEMBERS)>>>{});
+    } else {
+      static constexpr auto NAMES = memberNames<T>();
+      auto &[... each] = object;
+      size_t place = 0;
+      // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): only addresses are taken
+      (describeMember(members, prefix, base, object, each, NAMES[place++]), ...);
+    }
+  }
+
+  template<typename T>
+  [[nodiscard]] std::vector<DescribedMember> describedMembers() {
+    std::vector<DescribedMember> members;
+    describeMembers<T>(members, {}, 0);
+    return members;
+  }
+
+  // Part of what a save holds: where the members lie, what kind they are, how they
+  // are called.
+  template<typename T>
+  [[nodiscard]] uint64_t hashOfMembers(std::span<const DescribedMember> members) {
     const uint64_t bytes = sizeof(T);
     std::vector<std::byte> hashed;
     const auto start = std::as_bytes(std::span{&bytes, 1});
     hashed.insert(hashed.end(), start.begin(), start.end());
-    reflectHashed<T>(hashed, 0);
+    for (const DescribedMember &member: members) {
+      const std::array<uint64_t, 4> numbers{member.offset, member.size, member.kind, member.name.size()};
+      const auto fixed = std::as_bytes(std::span{numbers});
+      hashed.insert(hashed.end(), fixed.begin(), fixed.end());
+      const auto text = std::as_bytes(std::span{member.name});
+      hashed.insert(hashed.end(), text.begin(), text.end());
+    }
     return hashOf(hashed);
+  }
+
+  // Of SaveSchema::reflect.
+  template<typename T>
+  [[nodiscard]] uint64_t reflectHash() {
+    return hashOfMembers<T>(describedMembers<T>());
+  }
+
+  // What differs between what a save says and what was looked for, for a person.
+  [[nodiscard]] inline std::string describeDifference(std::span<const DescribedMember> saved,
+                                                      std::span<const DescribedMember> wanted) {
+    std::string out;
+    const auto say = [&](const std::string &text) {
+      if (!out.empty()) {
+        out += "; ";
+      }
+      out += text;
+    };
+    for (const DescribedMember &member: wanted) {
+      const auto found = std::ranges::find(saved, member.path, &DescribedMember::path);
+      if (found == saved.end()) {
+        say(member.path + ": not in the save");
+      } else if (found->offset != member.offset) {
+        say(member.path + ": offset " + std::to_string(member.offset) + ", in the save " + std::to_string(found->offset));
+      } else if (found->size != member.size) {
+        say(member.path + ": " + std::to_string(member.size) + " bytes, in the save " + std::to_string(found->size));
+      } else if (found->kind != member.kind) {
+        say(member.path + ": another kind of number than in the save");
+      }
+    }
+    for (const DescribedMember &member: saved) {
+      if (std::ranges::find(wanted, member.path, &DescribedMember::path) == wanted.end()) {
+        say(member.path + ": only in the save");
+      }
+    }
+    return out;
+  }
+
+  // Generated functions of a component of reflect that is not just bytes.
+  template<typename T>
+  inline constexpr bool isStdString = std::is_same_v<T, std::string>;
+  template<typename T>
+  inline constexpr bool isStdVector = false;
+  template<typename E, typename A>
+  inline constexpr bool isStdVector<std::vector<E, A>> = true;
+  template<typename T>
+  inline constexpr bool isStdArray = false;
+  template<typename E, size_t N>
+  inline constexpr bool isStdArray<std::array<E, N>> = true;
+  // What can be bound member by member, whether just bytes or not.
+  template<typename T>
+  inline constexpr bool canBind = std::is_aggregate_v<T> && !std::is_empty_v<T> && !HasTupleSize<T> && !std::is_array_v<T>;
+
+  template<typename T>
+  void writeMember(const T &value, SaveWriter &writer);
+  template<typename T>
+  void readMember(T &value, SaveReader &reader);
+  template<typename T>
+  void appendSignature(std::string &to, const std::string &path);
+
+  template<typename T>
+  void writeMembers(const T &value, SaveWriter &writer) {
+    const auto &[... each] = value;
+    (writeMember(each, writer), ...);
+  }
+
+  template<typename T>
+  void readMembers(T &value, SaveReader &reader) {
+    auto &[... each] = value;
+    (readMember(each, reader), ...);
+  }
+
+  template<typename T>
+  void writeMember(const T &value, SaveWriter &writer) {
+    static_assert(!std::is_pointer_v<T> && !std::is_member_pointer_v<T>,
+                  "sc::ecs: reflect: a pointer means nothing to a later run; use custom");
+    if constexpr (isStdString<T>) {
+      writer.putString(value);
+    } else if constexpr (std::is_same_v<T, std::vector<Entity>>) {
+      writer.putEntities(value);
+    } else if constexpr (isStdVector<T>) {
+      using Element = T::value_type;
+      static_assert(!std::is_same_v<Element, bool>, "sc::ecs: reflect: vector<bool> has no elements to save; use custom");
+      writer.put<uint64_t>(value.size());
+      if constexpr (std::is_trivially_copyable_v<Element> && !canBind<Element>) {
+        writer.putBytes(std::as_bytes(std::span{value}));
+      } else {
+        for (const Element &each: value) {
+          writeMember(each, writer);
+        }
+      }
+    } else if constexpr (std::is_array_v<T> || isStdArray<T>) {
+      for (const auto &each: value) {
+        writeMember(each, writer);
+      }
+    } else if constexpr (canBind<T>) {
+      writeMembers(value, writer);
+    } else {
+      static_assert(std::is_trivially_copyable_v<T>,
+                    "sc::ecs: reflect: no way to save this member by itself; write custom functions");
+      warnIfOnlySize<T>();
+      writer.put(value);
+    }
+  }
+
+  template<typename T>
+  void readMember(T &value, SaveReader &reader) {
+    if constexpr (isStdString<T>) {
+      value = reader.getString();
+    } else if constexpr (std::is_same_v<T, std::vector<Entity>>) {
+      value = reader.getEntities();
+    } else if constexpr (isStdVector<T>) {
+      using Element = T::value_type;
+      const auto count = reader.get<uint64_t>();
+      // Not more than the bytes left could hold, whatever the number says; a member
+      // of no bytes in a save cannot be asked for by more than it has.
+      if constexpr (std::is_trivially_copyable_v<Element> && !canBind<Element>) {
+        if (count > reader.left() / sizeof(Element)) {
+          reader.skip(reader.left() + 1);
+          return;
+        }
+        const std::span<const std::byte> bytes = reader.getBytes(count * sizeof(Element));
+        value.resize(static_cast<size_t>(count));
+        if (!bytes.empty()) {
+          std::memcpy(static_cast<void *>(value.data()), bytes.data(), bytes.size());
+        }
+      } else {
+        if (count > reader.left()) {
+          reader.skip(reader.left() + 1);
+          return;
+        }
+        value.resize(static_cast<size_t>(count));
+        for (Element &each: value) {
+          readMember(each, reader);
+          if (reader.failed()) {
+            return;
+          }
+        }
+      }
+    } else if constexpr (std::is_array_v<T> || isStdArray<T>) {
+      for (auto &each: value) {
+        readMember(each, reader);
+      }
+    } else if constexpr (canBind<T>) {
+      readMembers(value, reader);
+    } else {
+      value = reader.get<T>();
+    }
+  }
+
+  // Of a member with generated functions: names and what it is made of, not where it
+  // lies, which standard libraries differ in and the save does not depend on.
+  template<typename T>
+  void appendMembersSignature(std::string &to, const std::string &path) {
+    static constexpr auto NAMES = memberNames<T>();
+    T &object = reflectObject<T>.value;
+    auto &[... each] = object;
+    size_t place = 0;
+    (appendSignature<std::remove_cvref_t<decltype(each)>>(to, path + "." + std::string{NAMES[place++]}), ...);
+  }
+
+  template<typename T>
+  void appendSignature(std::string &to, const std::string &path) {
+    if constexpr (isStdString<T>) {
+      to += path + ":string;";
+    } else if constexpr (isStdVector<T>) {
+      to += path + ":vector;";
+      appendSignature<typename T::value_type>(to, path + "[]");
+    } else if constexpr (std::is_array_v<T>) {
+      to += path + ":array" + std::to_string(std::extent_v<T>) + ";";
+      appendSignature<std::remove_extent_t<T>>(to, path + "[]");
+    } else if constexpr (isStdArray<T>) {
+      to += path + ":array" + std::to_string(std::tuple_size_v<T>) + ";";
+      appendSignature<typename T::value_type>(to, path + "[]");
+    } else if constexpr (canBind<T>) {
+      appendMembersSignature<T>(to, path);
+    } else {
+      to += path + ":" + std::to_string(layoutKind<T>()) + "/" + std::to_string(sizeof(T)) + ";";
+    }
   }
 
   // What Rules::layout with the members of T in their order comes to, for a save
@@ -723,6 +987,7 @@ namespace sc::ecs::internal {
     // SaveSchema::reflect and of Rules::layout. 0 if it cannot.
     uint64_t oldReflectHash = 0;
     uint64_t oldPlainHash = 0;
+    std::vector<DescribedMember> oldMembers;
     // Makes the component at the place from the bytes of an old one.
     std::function<void(std::byte *, const std::byte *)> convert;
   };
@@ -793,6 +1058,8 @@ namespace sc::ecs::internal {
     uint64_t layoutHash = 0;
     // Of Rules::acceptHash.
     std::vector<uint64_t> acceptedHashes;
+    // Of SaveSchema::reflect: what it hashed.
+    std::vector<DescribedMember> layoutMembers;
     std::vector<Migration> migrations;
   };
 
@@ -1005,6 +1272,17 @@ namespace sc::ecs::internal {
 
     std::function<void(const T &, SaveWriter &)> write;
     std::function<T(SaveReader &)> read;
+    // Of Rules::readOlder.
+    std::vector<std::pair<uint32_t, std::function<T(SaveReader &)>>> older;
+
+    [[nodiscard]] T readOlderVersion(SaveReader &reader) const {
+      const auto found =
+          std::ranges::find(older, reader.version(), [](const auto &each) -> const uint32_t & { return each.first; });
+      if (found == older.end()) {
+        throw std::runtime_error("sc::ecs: a version of a component nothing reads");
+      }
+      return found->second(reader);
+    }
 
     void expect(World &world, size_t count) const override { world.column<T>().expect(count); }
 
@@ -1075,6 +1353,7 @@ namespace sc::ecs::internal {
     uint64_t layoutHash = 0;
     // Of SaveSchema::acceptGlobalHash.
     std::vector<uint64_t> acceptedHashes;
+    std::vector<DescribedMember> layoutMembers;
   };
 
   // A block of SaveSchema::block.
@@ -1199,13 +1478,31 @@ namespace sc::ecs {
         return *this;
       }
 
+      // Of a struct reflect made functions for: a save of the older version holds Old
+      // instead, read the same way, of which the function makes T. Old is one too, or
+      // plain bytes. Without one, that version is damage.
+      template<typename Old, typename Function>
+      Rules &readOlder(uint32_t from, Function function) {
+        static_assert(std::is_invocable_r_v<T, Function &, Old>);
+        if (!m_entry.custom || m_entry.layoutHash == 0) {
+          throw std::logic_error("sc::ecs: readOlder is for a struct reflect made functions for");
+        }
+        static_cast<internal::TypedColumn<T> &>(m_entry).older.emplace_back(
+            from, [function = std::move(function)](SaveReader &reader) mutable -> T {
+              Old old{};
+              internal::readMember(old, reader);
+              return function(std::move(old));
+            });
+        return *this;
+      }
+
       // A save that says this about its layout, of the same version or an old type,
       // is taken to be what the schema says: for one that is known to be right though
       // it says otherwise, after a compiler spelt the names of members another way or
       // a member was only renamed. LoadFailure::savedHash has the number to put here.
       // Nothing checks then that it holds, and what it read is what the bytes say.
       Rules &acceptHash(uint64_t hash) {
-        if (m_entry.custom) {
+        if (m_entry.custom && m_entry.layoutHash == 0) {
           throw std::logic_error("sc::ecs: a custom component has no layout to accept");
         }
         m_entry.acceptedHashes.push_back(hash);
@@ -1307,8 +1604,10 @@ namespace sc::ecs {
         }
         uint64_t oldReflectHash = 0;
         uint64_t oldPlainHash = 0;
+        std::vector<internal::DescribedMember> oldMembers;
         if constexpr (internal::isReflectable<Old>) {
-          oldReflectHash = internal::reflectHash<Old>();
+          oldMembers = internal::describedMembers<Old>();
+          oldReflectHash = internal::hashOfMembers<Old>(oldMembers);
           oldPlainHash = internal::plainLayoutHash<Old>();
         }
         m_entry.migrations.push_back(
@@ -1316,6 +1615,7 @@ namespace sc::ecs {
              .oldBytes = sizeof(Old),
              .oldReflectHash = oldReflectHash,
              .oldPlainHash = oldPlainHash,
+             .oldMembers = std::move(oldMembers),
              .convert = [function = std::move(function)](std::byte *to, const std::byte *bytes) mutable {
                Old old{};
                std::memcpy(static_cast<void *>(&old), bytes, sizeof(Old));
@@ -1367,17 +1667,47 @@ namespace sc::ecs {
     // What members mean is not seen.
     //
     // For a plain struct: an aggregate of standard layout, public members and no base
-    // class with members of its own. Another one goes through bytes and Rules::layout.
-    // A struct without members has nothing to check. Rules work as for bytes.
+    // class with members of its own, or one ReflectedMembers says the members of.
+    // Another one goes through bytes and Rules::layout. A struct without members has
+    // nothing to check. Rules work as for bytes. A member that is a class it cannot look
+    // into counts by its size alone, with a warning of the compiler: ReflectedMembers
+    // looks into it, reflectOnlySize says that this is meant.
+    //
+    // A struct with std::string, std::vector or arrays of these, also in structs in it,
+    // goes through generated functions as custom does, so that they cannot differ:
+    // read takes what write wrote, and a vector of entities loses those left out. Its
+    // members are checked by name and what they are made of. Older versions go through
+    // readOlder. A member it has no way for does not compile: write custom yourself.
     template<typename T>
     Rules<T> reflect(std::string name, uint32_t version) {
-      static_assert(internal::isReflectable<T> || std::is_empty_v<T>,
-                    "sc::ecs: reflect is for an aggregate of standard layout; use bytes and Rules::layout");
-      Rules<T> rules = bytes<T>(std::move(name), version);
-      if constexpr (!std::is_empty_v<T>) {
-        rules.m_entry.layoutHash = internal::reflectHash<T>();
+      if constexpr (std::is_trivially_copyable_v<T>) {
+        static_assert(internal::canDescribe<T> || std::is_empty_v<T>,
+                      "sc::ecs: reflect is for an aggregate of standard layout; use bytes and Rules::layout");
+        Rules<T> rules = bytes<T>(std::move(name), version);
+        if constexpr (!std::is_empty_v<T>) {
+          rules.m_entry.layoutMembers = internal::describedMembers<T>();
+          rules.m_entry.layoutHash = internal::hashOfMembers<T>(rules.m_entry.layoutMembers);
+        }
+        return rules;
+      } else {
+        static_assert(internal::canBind<T> && std::is_default_constructible_v<T>,
+                      "sc::ecs: reflect is for an aggregate; write custom functions");
+        auto *const typed = &static_cast<internal::TypedColumn<T> &>(entry<T>());
+        Rules<T> rules = custom<T>(
+            std::move(name), version, [](const T &value, SaveWriter &writer) { internal::writeMembers(value, writer); },
+            [typed](SaveReader &reader) {
+              if (reader.version() != typed->version) {
+                return typed->readOlderVersion(reader);
+              }
+              T value{};
+              internal::readMembers(value, reader);
+              return value;
+            });
+        std::string signature;
+        internal::appendMembersSignature<T>(signature, {});
+        rules.m_entry.layoutHash = internal::hashOf(std::as_bytes(std::span{signature}));
+        return rules;
       }
-      return rules;
     }
 
     // T goes into a save through the functions: write(const T &, SaveWriter &)
@@ -1440,8 +1770,9 @@ namespace sc::ecs {
       addGlobal<T>(
           std::move(name), version, sizeof(T), [](const T &value, SaveWriter &writer) { writer.put(value); },
           [](SaveReader &reader) { return reader.get<T>(); });
-      if constexpr (internal::isReflectable<T>) {
-        m_globals.back()->layoutHash = internal::reflectHash<T>();
+      if constexpr (internal::canDescribe<T>) {
+        m_globals.back()->layoutMembers = internal::describedMembers<T>();
+        m_globals.back()->layoutHash = internal::hashOfMembers<T>(m_globals.back()->layoutMembers);
       }
     }
 
@@ -2252,6 +2583,7 @@ namespace sc::ecs {
       section(internal::SECTION_GLOBALS, [&] { writeGlobals(writer); });
       section(internal::SECTION_SETS, [&] { writeSets(writer); });
       section(internal::SECTION_GLOBAL_LAYOUTS, [&] { writeGlobalLayouts(writer); }, 0);
+      section(internal::SECTION_LAYOUT_MEMBERS, [&] { writeLayoutMembers(writer); }, 0);
       internal::checkSavedBytes(meta.size(), internal::MAX_META_BYTES, "what a save holds apart from components");
 
       const size_t metaOffset = at;
@@ -2483,7 +2815,7 @@ namespace sc::ecs {
           bytes += m_copies[i].size() * (FRAME_BYTES + sizeof(internal::PageMask));
         }
       }
-      bytes += sizeof(uint64_t) * 3;
+      bytes += (sizeof(uint64_t) * 3) + layoutMembersBytes();
       for (const SaveSchema::NamedSet &set: m_schema.m_sets) {
         bytes += sizeof(uint64_t) + sizeof(uint32_t) + set.name.size();
       }
@@ -2552,6 +2884,48 @@ namespace sc::ecs {
           writer.put<uint32_t>(m_setAreas[i]);
         }
       }
+    }
+
+    void writeLayoutMembers(internal::MetaWriter &writer) const {
+      const auto describe = [&](const std::string &name, std::span<const internal::DescribedMember> members) {
+        writer.put<uint64_t>(name.size());
+        writer.putBytes(std::as_bytes(std::span{name}));
+        writer.put<uint64_t>(members.size());
+        for (const internal::DescribedMember &member: members) {
+          writer.put<uint64_t>(member.path.size());
+          writer.putBytes(std::as_bytes(std::span{member.path}));
+          writer.put<uint64_t>(member.offset);
+          writer.put<uint64_t>(member.size);
+          writer.put<uint64_t>(member.kind);
+        }
+      };
+      for (const auto &entry: m_schema.m_entries) {
+        if (entry->saved && !entry->layoutMembers.empty()) {
+          describe(entry->name, entry->layoutMembers);
+        }
+      }
+      for (size_t i = 0; i < m_globalCopies.size(); ++i) {
+        if (m_globalCopies[i].held && !m_schema.m_globals[i]->layoutMembers.empty()) {
+          describe(m_schema.m_globals[i]->name, m_schema.m_globals[i]->layoutMembers);
+        }
+      }
+    }
+
+    [[nodiscard]] size_t layoutMembersBytes() const {
+      size_t bytes = 0;
+      const auto count = [&](const std::string &name, std::span<const internal::DescribedMember> members) {
+        bytes += (2 * sizeof(uint64_t)) + name.size();
+        for (const internal::DescribedMember &member: members) {
+          bytes += (4 * sizeof(uint64_t)) + member.path.size();
+        }
+      };
+      for (const auto &entry: m_schema.m_entries) {
+        count(entry->name, entry->layoutMembers);
+      }
+      for (const auto &global: m_schema.m_globals) {
+        count(global->name, global->layoutMembers);
+      }
+      return bytes;
     }
 
     void writeGlobalLayouts(internal::MetaWriter &writer) const {
@@ -3081,6 +3455,46 @@ namespace sc::ecs {
           !sections[internal::SECTION_FRAMES]) {
         return Failed{LoadError::Damaged};
       }
+      // What the save says a name looks like; empty if it does not, or not readably,
+      // as this only makes a message.
+      const auto savedMembers = [&](std::string_view wanted) {
+        std::vector<internal::DescribedMember> found;
+        if (!sections[internal::SECTION_LAYOUT_MEMBERS]) {
+          return found;
+        }
+        internal::MetaReader described{*sections[internal::SECTION_LAYOUT_MEMBERS]};
+        while (!described.done()) {
+          uint64_t nameSize = 0;
+          std::string name;
+          uint64_t count = 0;
+          if (!described.get(nameSize) || !described.getString(name, nameSize) || !described.get(count)) {
+            return std::vector<internal::DescribedMember>{};
+          }
+          std::vector<internal::DescribedMember> members;
+          for (uint64_t i = 0; i < count; ++i) {
+            internal::DescribedMember member{};
+            uint64_t pathSize = 0;
+            if (!described.get(pathSize) || !described.getString(member.path, pathSize) ||
+                !described.get(member.offset) || !described.get(member.size) || !described.get(member.kind)) {
+              return std::vector<internal::DescribedMember>{};
+            }
+            members.push_back(std::move(member));
+          }
+          if (name == wanted) {
+            found = std::move(members);
+          }
+        }
+        return found;
+      };
+      const auto mismatch = [&](const std::string &name, uint64_t saved, uint64_t expected,
+                                std::span<const internal::DescribedMember> wanted) {
+        LoadFailure failure{LoadError::ComponentMismatch, name};
+        failure.savedHash = saved;
+        failure.expectedHash = expected;
+        failure.detail = internal::describeDifference(savedMembers(name), wanted);
+        return Failed{std::move(failure)};
+      };
+
       internal::MetaReader reader{*sections[internal::SECTION_ALLOCATOR]};
 
       internal::AllocatorState state;
@@ -3152,6 +3566,10 @@ namespace sc::ecs {
             if (version > entry->version || (savedAsBytes && version == entry->version)) {
               return Failed{std::in_place, LoadError::ComponentMismatch, name};
             }
+            if (version == entry->version && entry->layoutHash != 0 && layoutHash != 0 &&
+                entry->layoutHash != layoutHash && !std::ranges::contains(entry->acceptedHashes, layoutHash)) {
+              return mismatch(name, layoutHash, entry->layoutHash, {});
+            }
           } else if (entry->version != version || entry->valueBytes() != valueBytes) {
             const auto found = std::ranges::find_if(entry->migrations, [&](const internal::Migration &each) {
               return each.from == version && each.oldBytes == valueBytes;
@@ -3161,18 +3579,12 @@ namespace sc::ecs {
             }
             if (layoutHash != 0 && found->oldReflectHash != 0 && layoutHash != found->oldReflectHash &&
                 layoutHash != found->oldPlainHash && !std::ranges::contains(entry->acceptedHashes, layoutHash)) {
-              LoadFailure failure{LoadError::ComponentMismatch, name};
-              failure.savedHash = layoutHash;
-              failure.expectedHash = found->oldReflectHash;
-              return Failed{std::move(failure)};
+              return mismatch(name, layoutHash, found->oldReflectHash, found->oldMembers);
             }
             migration = &*found;
           } else if (entry->layoutHash != 0 && layoutHash != 0 && entry->layoutHash != layoutHash &&
                      !std::ranges::contains(entry->acceptedHashes, layoutHash)) {
-            LoadFailure failure{LoadError::ComponentMismatch, name};
-            failure.savedHash = layoutHash;
-            failure.expectedHash = entry->layoutHash;
-            return Failed{std::move(failure)};
+            return mismatch(name, layoutHash, entry->layoutHash, entry->layoutMembers);
           }
         }
         table.push_back({.entry = entry,
@@ -3372,10 +3784,7 @@ namespace sc::ecs {
           });
           if (layout != globalLayouts.end() && layout->second != global->layoutHash &&
               !std::ranges::contains(global->acceptedHashes, layout->second)) {
-            LoadFailure failure{LoadError::ComponentMismatch, name};
-            failure.savedHash = layout->second;
-            failure.expectedHash = global->layoutHash;
-            return Failed{std::move(failure)};
+            return mismatch(name, layout->second, global->layoutHash, global->layoutMembers);
           }
         }
         try {

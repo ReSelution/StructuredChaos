@@ -2,7 +2,8 @@
 """What must not compile, which no test in a program can say.
 
 Compiles cases.cpp once per case with the flags of the tests, and wants each case
-to fail with its message, or to pass where it says ok. Takes the build directory.
+to fail with its message, to pass where it says ok, with no warning from our code, or
+to pass with a warning where it says warn: and the message. Takes the build directory.
 A wrong include in cases.cpp fails every case with the wrong message, not silently.
 """
 
@@ -42,7 +43,16 @@ def run(build: pathlib.Path, flags: list[str], name: str, wanted: str) -> str | 
         text=True,
     )
     if wanted == "ok":
-        return None if done.returncode == 0 else f"{name}: should compile:\n{done.stderr[:2000]}"
+        if done.returncode != 0:
+            return f"{name}: should compile:\n{done.stderr[:2000]}"
+        if "sc::ecs:" in done.stderr:
+            return f"{name}: should compile without a word:\n{done.stderr[:2000]}"
+        return None
+    if wanted.startswith("warn:"):
+        message = wanted.removeprefix("warn:").strip()
+        if done.returncode != 0:
+            return f"{name}: should compile, with a warning:\n{done.stderr[:2000]}"
+        return None if message in done.stderr else f"{name}: no warning: {message}"
     if done.returncode == 0:
         return f"{name}: compiles, but should fail with: {wanted}"
     if wanted not in done.stderr:

@@ -2,13 +2,21 @@
 // is to fail with, or ok where the rule has to let it through.
 
 #include <array>
+#include <map>
 #include <string>
+#include <tuple>
+#include <vector>
 
 #include "sc/ecs/save.hpp"
 #include "sc/ecs/scheduler.hpp"
 #include "sc/io/codec.hpp"
 
 using namespace sc::ecs;
+
+namespace {
+  class Named;
+  class Meant;
+} // namespace
 
 namespace {
 
@@ -76,7 +84,67 @@ namespace {
     std::array<float, 3> values;
   };
 
+  struct WithMap {
+    std::string name;
+    std::map<int, int> table;
+  };
+  struct StringAndPointer {
+    std::string name;
+    int *p;
+  };
+  struct WithBools {
+    std::string name;
+    std::vector<bool> flags;
+  };
+
+  class Opaque {
+  public:
+    Opaque() = default;
+    float x = 0.0f;
+    float y = 0.0f;
+  };
+  class Named {
+  public:
+    Named() = default;
+    float x = 0.0f;
+  };
+  class Meant {
+  public:
+    Meant() = default;
+    float x = 0.0f;
+  };
+  struct WithOpaque {
+    int count;
+    Opaque position;
+  };
+  struct WithOpaqueArray {
+    std::array<Opaque, 2> positions;
+  };
+  struct WithOpaqueGenerated {
+    std::string name;
+    Opaque position;
+  };
+  struct WithNamed {
+    int count;
+    Named position;
+  };
+  struct WithMeant {
+    int count;
+    Meant position;
+  };
+
   [[maybe_unused]] SaveSchema makeSchema() { return {}; }
+
+} // namespace
+
+template<>
+struct sc::ecs::ReflectedMembers<Named> {
+  static constexpr std::tuple MEMBERS{&Named::x};
+};
+template<>
+inline constexpr bool sc::ecs::reflectOnlySize<Meant> = true;
+
+namespace {
 
   [[maybe_unused]] void cases(SaveSchema &schema) {
 // CASE ok | ok
@@ -85,7 +153,25 @@ namespace {
     schema.reflect<OuterKept>("b", 2).migrateByName<OuterOld>(1);
     schema.reflect<WithStdArray>("c", 1);
     schema.bytes<WithPointer>("d", 1);
+    schema.reflect<WithNamed>("e", 1);
+    schema.reflect<WithMeant>("f", 1);
     const WorldSaver saver{schema, sc::io::defaultCodec()};
+#endif
+// CASE opaque_member | warn: reflect sees only the size of this member
+#ifdef CASE_opaque_member
+    schema.reflect<WithOpaque>("a", 1);
+#endif
+// CASE opaque_array | warn: reflect sees only the size of this member
+#ifdef CASE_opaque_array
+    schema.reflect<WithOpaqueArray>("a", 1);
+#endif
+// CASE opaque_generated | warn: reflect sees only the size of this member
+#ifdef CASE_opaque_generated
+    schema.reflect<WithOpaqueGenerated>("a", 1);
+#endif
+// CASE opaque_global | warn: reflect sees only the size of this member
+#ifdef CASE_opaque_global
+    schema.global<WithOpaque>("a", 1);
 #endif
 // CASE lost | a member of the old type would be lost
 #ifdef CASE_lost
@@ -138,6 +224,18 @@ namespace {
 // CASE temporary_schema | deleted
 #ifdef CASE_temporary_schema
     const WorldSaver saver{makeSchema(), sc::io::defaultCodec()};
+#endif
+// CASE generated_unknown | no way to save this member by itself
+#ifdef CASE_generated_unknown
+    schema.reflect<WithMap>("a", 1);
+#endif
+// CASE generated_pointer | a pointer means nothing to a later run
+#ifdef CASE_generated_pointer
+    schema.reflect<StringAndPointer>("a", 1);
+#endif
+// CASE generated_bools | vector<bool> has no elements to save
+#ifdef CASE_generated_bools
+    schema.reflect<WithBools>("a", 1);
 #endif
 // CASE inherited_write | Inherited only reads
 #ifdef CASE_inherited_write
