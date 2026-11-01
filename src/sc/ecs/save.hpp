@@ -33,6 +33,7 @@
 #include "sc/threading/background.hpp"
 #include "sc/threading/threading.hpp"
 
+#include "inherit.hpp"
 #include "relation.hpp"
 #include "resource.hpp"
 #include "world.hpp"
@@ -3239,6 +3240,14 @@ namespace sc::ecs {
     }
     const Key key = reader.get<Key>();
     return reader.failed() ? ResourceHandle<T>{} : cache.bind(key);
+  }
+
+  // Names InheritsFrom in the schema. An entity whose prefab is left out of a save
+  // loses it and keeps its entity. The prefabs themselves are entities like any
+  // other, to be saved with their components, or made anew and named with set and
+  // the handles a game keeps. Only what an entity has of its own stays with it.
+  inline void saveInherits(SaveSchema &schema, const std::string &name, uint32_t version) {
+    schema.bytes<InheritsFrom>(name, version).skipIfGone([](const InheritsFrom &link) { return link.prefab; });
   }
 
   // Names both sides of relate<Kind> in the schema, as name/relation and
