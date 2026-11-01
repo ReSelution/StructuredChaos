@@ -662,6 +662,9 @@ namespace sc::ecs::internal {
     // the Share of every thread in every area, 129 cache lines each. Nothing may create or destroy next to it, as next
     // to destroy: the shares are the threads' own and read without a lock.
     [[nodiscard]] size_t alive() const noexcept {
+      if (m_mirrors) {
+        return m_mirroredAlive;
+      }
       size_t count = size_t{pageCount()} << PAGE_BITS;
       const uint32_t areas = m_areaCount.load(std::memory_order_acquire);
       for (uint32_t area = 0; area < areas; ++area) {
@@ -755,6 +758,36 @@ namespace sc::ecs::internal {
       }
       m_pageCount.store(static_cast<uint32_t>(state.pages.size()), std::memory_order_release);
       return true;
+    }
+
+    // Takes on the pages of another allocator, in the same order, for an allocator
+    // that only mirrors it and makes no entity. False if it made one of its own, or
+    // mirrored another: its pages are not the start of those. No free indices come
+    // along, alive gives what the other one had. mirrorGeneration then takes on the
+    // generations of every page.
+    [[nodiscard]] bool mirrorPages(const EntityAllocator &from) {
+      const uint32_t have = pageCount();
+      const uint32_t pages = from.pageCount();
+      if (have > pages || !std::equal(order(), order() + have, from.order())) {
+        return false;
+      }
+      const std::scoped_lock lock{m_pageMutex};
+      for (uint32_t place = have; place < pages; ++place) {
+        const uint32_t page = from.order()[place];
+        makeBlock(page << PAGE_BITS);
+        order()[place] = page;
+        owners()[page].store(from.owners()[page].load(std::memory_order_relaxed), std::memory_order_release);
+      }
+      m_pageCount.store(pages, std::memory_order_release);
+      m_mirrors = true;
+      m_mirroredAlive = from.alive();
+      return true;
+    }
+
+    // Other threads may do other pages.
+    void mirrorGeneration(const EntityAllocator &from, uint32_t place) noexcept {
+      const uint32_t first = order()[place] << PAGE_BITS;
+      std::copy_n(from.generation(first), PAGE_SIZE, generation(first));
     }
 
     // destroyMany in two halves, for threads that take a page of entities
@@ -1073,6 +1106,9 @@ namespace sc::ecs::internal {
     // area is shifted down for that, see the constructor.
     uint32_t m_pageLimit;
     unsigned m_startShift;
+    // See mirrorPages.
+    bool m_mirrors = false;
+    size_t m_mirroredAlive = 0;
     std::byte *m_reserved;
     Area m_common{startOf(COMMON_AREA)};
     alignas(64) std::atomic<uint32_t> m_pageCount{0};

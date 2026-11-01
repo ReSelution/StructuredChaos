@@ -1,0 +1,180 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <tuple>
+#include <type_traits>
+#include <vector>
+
+#include "sc/threading/threading.hpp"
+
+#include "world.hpp"
+
+// Copies components from one world into another, for a world that renders what a
+// world that simulates has computed. Nothing in a world ever moves, so an entity
+// has the same index, generation and slot in both, and a handle means the same.
+//
+//   World simulation;
+//   World render[2];
+//   Extractor<Transform, Sprite> extractors[2]{Extractor<Transform, Sprite>{render[0]},
+//                                              Extractor<Transform, Sprite>{render[1]}};
+//   simulation.trackChanges<Transform>();        // copies only what changed, if tracked
+//
+//   extractors[next].extract(simulation);        // at a schedule point: all that blocks
+//   std::swap(next, current);                    // to interpolate from one to the other
+//
+// One target holds what it took last, so two of them taken in turns hold the last
+// two ticks, with nothing copied for that: each only catches up with what changed
+// since it was last taken.
+namespace sc::ecs {
+
+  // Keeps one world in step with another, for the components named.
+  //
+  // The target only follows: it must make no entity, or its pages no longer are
+  // those of the world it follows, which extract says with std::logic_error, also
+  // for a target that has entities at the first one, or more pages than another
+  // world it is then made to follow. One Extractor per target. World::alive gives
+  // what the other world had at the extract. Reading is what it is for. Components
+  // it writes itself of the kinds named are overwritten without a word or not,
+  // depending on what changed in the world it follows.
+  //
+  // Other components of its own are its own to keep, on the entities it knows from
+  // there, as resources or what belongs to the GPU: they go when their entity is
+  // gone from the other world, with their onRemove hooks.
+  //
+  // World::onAdd and onRemove of the target run for what came and went since the
+  // last extract, also where a new entity has taken the slot of one that went, which
+  // the masks alone do not show; onRemove with the old handle and the old value
+  // first, then onAdd with the new ones, whose values are there by then. Of a
+  // component with hooks extract goes through the page's every entity, otherwise it
+  // does not. They run on several threads at once, a page each, and must not throw.
+  // With two targets taken in turns, each runs its own: hooks go on one of them. No
+  // hook says that a value changed: Changed<Component> in the target says that, for
+  // every 64 entities, if it tracks changes.
+  //
+  // Components must be trivially copyable. With a column that tracks changes
+  // (World::trackChanges, since before the last extract) only the words that changed
+  // are copied, with the same limits as SaveCopy::Changed: a write through a
+  // reference kept from before an extract is not seen, and a loop that takes a
+  // component to write marks all it goes through.
+  template<typename... Components>
+  class Extractor {
+    static_assert(sizeof...(Components) != 0);
+    static_assert((std::is_trivially_copyable_v<Components> && ...), "sc::ecs: a component is copied as bytes");
+
+  public:
+    // Keeps a reference to it.
+    explicit Extractor(World &target) : m_target(target) {}
+
+    // Nothing may run on either world next to it. The copying runs on the calling
+    // thread and at most helpers threads of the pool, a page each.
+    void extract(World &from, size_t helpers = SIZE_MAX) {
+      // Before the first one it must have nothing, or its pages only look the same.
+      const uint32_t pagesBefore = m_target.pageCount();
+      if ((!m_everExtracted && pagesBefore != 0) || !m_target.mirrorPages(from)) {
+        throw std::logic_error("sc::ecs: the target of an Extractor made entities of its own or followed another");
+      }
+      const auto ownColumns = [&] {
+        std::vector<internal::ColumnBase *> own;
+        const std::array<const internal::ColumnBase *, sizeof...(Components)> named{
+            &m_target.template column<Components>()...};
+        for (internal::ColumnBase *const column: m_target.columns()) {
+          if (std::ranges::find(named, column) == named.end()) {
+            own.push_back(column);
+          }
+        }
+        return own;
+      };
+      const bool goesOn = m_extracted && m_worldId == from.id() && from.tick() - m_since < MAX_TICKS_APART;
+      m_extracted = false;
+      const std::tuple<World::ColumnOf<Components> &...> sources{from.template column<Components>()...};
+      const std::tuple<World::ColumnOf<Components> &...> targets{m_target.template column<Components>()...};
+      std::array<const uint32_t *, sizeof...(Components)> since{};
+      for (size_t i = 0; i < since.size(); ++i) {
+        since[i] = goesOn && m_tracked[i] ? &m_since : nullptr;
+      }
+      std::vector<uint32_t> numbers;
+      from.pageNumbers(numbers);
+      // What goes first, while the handles of the target are as they were. Only if
+      // somebody could notice: for an extract without hooks or components of its own,
+      // comparing the generations of every page would be all this does.
+      const std::vector<internal::ColumnBase *> own = ownColumns();
+      const bool hooked = [&]<size_t... Is>(std::index_sequence<Is...>) {
+        return (std::get<Is>(targets).hasHooks() || ...);
+      }(std::index_sequence_for<Components...>{});
+      if (pagesBefore != 0 && (hooked || !own.empty())) {
+        std::vector<std::vector<Entity>> dead(pagesBefore);
+        threading::parallelFor(pagesBefore, 1, helpers, [&](size_t first, size_t last) {
+          for (size_t place = first; place < last; ++place) {
+            const uint32_t number = numbers[place];
+            const uint32_t *const before = m_target.pageGenerations(number);
+            const uint32_t *const after = from.pageGenerations(number);
+            [&]<size_t... Is>(std::index_sequence<Is...>) {
+              (..., (std::get<Is>(targets).hasHooks()
+                         ? std::get<Is>(targets).mirrorRemoved(std::get<Is>(sources), number, before, after)
+                         : void()));
+            }(std::index_sequence_for<Components...>{});
+            if (!own.empty() && !std::equal(before, before + PAGE_SIZE, after)) {
+              for (uint32_t slot = 0; slot < PAGE_SIZE; ++slot) {
+                if (before[slot] != after[slot]) {
+                  dead[place].push_back(makeEntity((number << PAGE_BITS) + slot, before[slot]));
+                }
+              }
+            }
+          }
+        });
+        // On this thread: these columns are not kept apart by page here.
+        for (const std::vector<Entity> &entities: dead) {
+          for (const Entity entity: entities) {
+            for (internal::ColumnBase *const column: own) {
+              column->runRemoved(entity);
+              column->eraseAlone(indexOf(entity));
+            }
+          }
+        }
+      }
+      std::atomic<size_t> copied{0};
+      threading::parallelFor(numbers.size(), 1, helpers, [&](size_t first, size_t last) {
+        size_t bytes = 0;
+        for (size_t place = first; place < last; ++place) {
+          m_target.mirrorGeneration(from, static_cast<uint32_t>(place));
+          [&]<size_t... Is>(std::index_sequence<Is...>) {
+            ((bytes += std::get<Is>(targets).mirrorPage(std::get<Is>(sources), numbers[place], since[Is],
+                                                                m_target.pageGenerations(numbers[place]))),
+             ...);
+          }(std::index_sequence_for<Components...>{});
+        }
+        copied.fetch_add(bytes, std::memory_order_relaxed);
+      });
+      m_copiedBytes = copied.load(std::memory_order_relaxed);
+      [&]<size_t... Is>(std::index_sequence<Is...>) {
+        ((m_tracked[Is] = std::get<Is>(sources).tracksChanges()), ...);
+      }(std::index_sequence_for<Components...>{});
+      // What is written from here on has a later tick.
+      m_since = from.advanceTick() - 1;
+      m_worldId = from.id();
+      m_extracted = true;
+      m_everExtracted = true;
+    }
+
+    // How many bytes of components the last extract copied.
+    [[nodiscard]] size_t copiedBytes() const noexcept { return m_copiedBytes; }
+
+  private:
+    // changedWords compares up to 2^31 ticks apart: half of that, as a save does.
+    static constexpr uint32_t MAX_TICKS_APART = uint32_t{1} << 30;
+
+    World &m_target;
+    bool m_extracted = false;
+    bool m_everExtracted = false;
+    uint64_t m_worldId = 0;
+    uint32_t m_since = 0;
+    std::array<bool, sizeof...(Components)> m_tracked{};
+    size_t m_copiedBytes = 0;
+  };
+
+} // namespace sc::ecs

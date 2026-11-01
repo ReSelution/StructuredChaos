@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -903,6 +904,120 @@ namespace sc::ecs::internal {
 
     void abandonLoad(uint32_t number, std::span<const uint64_t, PAGE_WORDS> mask) noexcept {
       forsake(headers()[number], number, countBits(mask));
+    }
+
+    // For a column with hooks, before mirrorPage and before the generations of the
+    // page change: takes away what the other column no longer has, with the onRemove
+    // hooks, called with the handle it had. That also goes for a slot whose entity
+    // is another one by now, which the masks do not show: mirrorPage then sees it as
+    // new. Generations are of the page before and after.
+    void mirrorRemoved(const Column &from, uint32_t number, const uint32_t *before, const uint32_t *after) {
+      Header *const found = findHeader(number);
+      if (found == nullptr || found->count.load(std::memory_order_relaxed) == 0) {
+        return;
+      }
+      Header &header = *found;
+      const Page source = from.page(number);
+      const uint32_t first = number << PAGE_BITS;
+      uint32_t gone = 0;
+      for (uint32_t word = 0; word < PAGE_WORDS; ++word) {
+        const uint64_t had = header.mask[word].load(std::memory_order_relaxed);
+        if (had == 0) {
+          continue;
+        }
+        const uint64_t has = source ? source.mask[word].load(std::memory_order_relaxed) : 0;
+        uint64_t leaving = had & ~has;
+        for (uint64_t both = had & has; both != 0; both &= both - 1) {
+          const uint32_t slot = (word * 64) + static_cast<uint32_t>(std::countr_zero(both));
+          if (before[slot] != after[slot]) {
+            leaving |= both & -both;
+          }
+        }
+        for (uint64_t bits = leaving; bits != 0; bits &= bits - 1) {
+          const uint32_t slot = (word * 64) + static_cast<uint32_t>(std::countr_zero(bits));
+          callHooks(m_hooks->removed, makeEntity(first + slot, before[slot]), valueOf(first + slot), nullptr, 0);
+        }
+        header.mask[word].store(had & ~leaving, std::memory_order_relaxed);
+        gone += static_cast<uint32_t>(std::popcount(leaving));
+      }
+      if (gone != 0) {
+        forsake(header, number, gone);
+      }
+    }
+
+    // Makes a page what it is in another column, see Extractor: the mask and the
+    // values, of those words that may differ if since is given (the other column
+    // must track changes then), then the onAdd hooks of what is new, with generations
+    // as the page has them by now. Returns the bytes copied. No other thread may use
+    // the page here or there; other threads may do other pages.
+    size_t mirrorPage(const Column &from, uint32_t number, const uint32_t *since, const uint32_t *generations) {
+      static_assert(std::is_trivially_copyable_v<T>, "sc::ecs: a component is mirrored as bytes");
+      const Page source = from.page(number);
+      const Header *const found = findHeader(number);
+      const uint32_t had = found != nullptr ? found->count.load(std::memory_order_relaxed) : 0;
+      if (!source) {
+        if (had != 0) {
+          Header &header = headers()[number];
+          for (uint32_t word = 0; word < PAGE_WORDS; ++word) {
+            header.mask[word].store(0, std::memory_order_relaxed);
+          }
+          forsake(header, number, had);
+        }
+        return 0;
+      }
+      Header &header = makeHeader(number);
+      if (source.count > had) {
+        occupy(header, number, 0, source.count - had);
+      } else if (source.count < had) {
+        // At least one stays, so this does not empty the page.
+        header.count.fetch_sub(had - source.count, std::memory_order_seq_cst);
+      }
+      uint64_t differing = 0;
+      uint64_t occupied = 0;
+      const bool addHooks = hasAddHooks();
+      std::array<uint64_t, PAGE_WORDS> added{};
+      for (uint32_t word = 0; word < PAGE_WORDS; ++word) {
+        const uint64_t mask = source.mask[word].load(std::memory_order_relaxed);
+        const uint64_t last = header.mask[word].load(std::memory_order_relaxed);
+        differing |= uint64_t{mask != last} << word;
+        occupied |= uint64_t{mask != 0} << word;
+        header.mask[word].store(mask, std::memory_order_relaxed);
+        if (addHooks) {
+          added[word] = mask & ~last;
+        }
+      }
+      uint64_t words = occupied;
+      // A page that had nothing has no values yet, whatever the ticks say.
+      if (since != nullptr && had != 0) {
+        words &= differing | from.changedWords(number, *since);
+      }
+      size_t copied = 0;
+      if constexpr (HAS_VALUE) {
+        T *const to = valuesOf(number);
+        for (uint64_t left = words; left != 0;) {
+          const auto first = static_cast<size_t>(std::countr_zero(left));
+          const auto count = static_cast<size_t>(std::countr_one(left >> first));
+          const size_t bytes = count * 64 * sizeof(T);
+          std::memcpy(static_cast<void *>(to + (first * 64)), static_cast<const void *>(source.values + (first * 64)),
+                      bytes);
+          copied += bytes;
+          left = first + count < 64 ? left & (~uint64_t{0} << (first + count)) : 0;
+        }
+      }
+      header.summary.store(occupied, std::memory_order_relaxed);
+      if (tracksChanges() && (words | differing) != 0) {
+        touchWords(number, words | differing);
+      }
+      if (addHooks) {
+        const uint32_t first = number << PAGE_BITS;
+        for (uint32_t word = 0; word < PAGE_WORDS; ++word) {
+          for (uint64_t bits = added[word]; bits != 0; bits &= bits - 1) {
+            const uint32_t slot = (word * 64) + static_cast<uint32_t>(std::countr_zero(bits));
+            runAddHooks(makeEntity(first + slot, generations[slot]), nullptr, 0);
+          }
+        }
+      }
+      return copied;
     }
 
     // m_hooks is what Edit looks at too, so that inlined into it, one look
