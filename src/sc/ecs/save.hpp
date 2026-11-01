@@ -269,6 +269,10 @@ namespace sc::ecs::internal {
   };
 
   inline constexpr uint64_t SAVE_MAGIC = 0x3130564153435343; // "CSCSAV01" in memory
+  // Frozen: whatever changes the bytes of a save needs a new number and a way to
+  // read the old ones. tests/ecs/save_golden.inc is a save that has to keep
+  // loading. A longer header, flags of its upper bits, a new block or a meta
+  // section that need not be understood need no new number.
   inline constexpr uint32_t FORMAT_VERSION = 1;
   // The meta block is a row of sections: id, flags, size, what it holds. One this
   // build does not know is passed over, unless SECTION_REQUIRED says that the save

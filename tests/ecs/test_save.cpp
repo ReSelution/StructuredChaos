@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <expected>
 #include <filesystem>
@@ -3009,5 +3010,174 @@ TEST_CASE("a layout that leaves a member out is refused", "[ecs][save]") {
       "test/custom", 1, [](const LayoutBefore &, sc::ecs::SaveWriter &) {},
       [](sc::ecs::SaveReader &) { return LayoutBefore{}; });
   CHECK_THROWS_AS(rules.layout(&LayoutBefore::x, &LayoutBefore::y), std::logic_error);
+}
+
+// A save of format 1 that has to keep loading: its schema and what it holds are
+// spelt out here on their own, and stay as they are. If this fails, the format
+// has changed: that takes a new FORMAT_VERSION and a way to read this one, not a
+// new file. To make the file, once, for a new format that keeps the old one:
+//   SC_GOLDEN_OUT=tests/ecs/save_golden.inc build-debug/tests/test_ecs "[.golden-write]"
+namespace {
+
+  constexpr unsigned char GOLDEN_SAVE[] = {
+#include "save_golden.inc"
+  };
+
+  struct GoldenPosition {
+    float x;
+    float y;
+  };
+  struct GoldenHealth {
+    int32_t value;
+  };
+  struct GoldenTag {};
+  struct GoldenLink {
+    Entity entity;
+  };
+  struct GoldenName {
+    std::string text;
+  };
+  struct GoldenGone {};
+  struct GoldenClock {
+    double seconds;
+  };
+  struct GoldenKind {};
+
+  constexpr uint32_t GOLDEN_COUNT = 5000;
+
+  // block holds what the block read, for checking.
+  SaveSchema goldenSchema(std::string &block) {
+    SaveSchema schema;
+    schema.bytes<GoldenPosition>("golden/position", 1).layout(&GoldenPosition::x, &GoldenPosition::y);
+    schema.bytes<GoldenHealth>("golden/health", 1);
+    schema.bytes<GoldenTag>("golden/tag", 1);
+    schema.bytes<GoldenLink>("golden/link", 1);
+    schema.custom<GoldenName>(
+        "golden/name", 1, [](const GoldenName &name, sc::ecs::SaveWriter &writer) { writer.putString(name.text); },
+        [](sc::ecs::SaveReader &reader) { return GoldenName{reader.getString()}; });
+    schema.skipEntitiesWith<GoldenGone>();
+    schema.global<GoldenClock>("golden/clock", 1);
+    schema.set<GoldenPosition, GoldenHealth>("golden/unit");
+    sc::ecs::saveRelation<GoldenKind>(schema, "golden/kind", 1);
+    schema.block(
+        "golden/block", 1, [](sc::ecs::SaveWriter &writer) { writer.putString("what is not in the world"); },
+        [&block](sc::ecs::SaveReader &reader) { block = reader.getString(); });
+    return schema;
+  }
+
+  // Which indices are what, from the number alone.
+  void fillGolden(World &world) {
+    sc::ecs::relate<GoldenKind>(world, sc::ecs::Cascade::Orphan);
+    std::vector<Entity> entities;
+    for (uint32_t i = 0; i < GOLDEN_COUNT; ++i) {
+      entities.push_back(i % 2 == 0 ? world.create<GoldenPosition, GoldenHealth>() : world.create());
+    }
+    world.setGlobal<GoldenClock>(12.5);
+    for (uint32_t i = 0; i < GOLDEN_COUNT; ++i) {
+      const Entity entity = entities[i];
+      world.emplace<GoldenPosition>(entity, static_cast<float>(i), 2.0f);
+      if (i % 2 == 0) {
+        world.emplace<GoldenHealth>(entity, static_cast<int32_t>(i));
+      }
+      if (i % 64 == 0) {
+        world.emplace<GoldenTag>(entity);
+      }
+      if (i % 5 == 0) {
+        world.emplace<GoldenLink>(entity, entities[i / 2]);
+      }
+      if (i % 100 == 0) {
+        world.emplace<GoldenName>(entity, "name " + std::to_string(i));
+      }
+      if (i % 11 == 0 && i != 0) {
+        world.emplace<sc::ecs::Relation<GoldenKind>>(entity, entities[0]);
+      }
+    }
+    for (uint32_t i = 0; i < GOLDEN_COUNT; ++i) {
+      if (i % 7 == 6) {
+        world.destroy(entities[i]);
+      } else if (i % 13 == 12) {
+        world.emplace<GoldenGone>(entities[i]);
+      }
+    }
+  }
+
+} // namespace
+
+TEST_CASE("write the golden save", "[.golden-write]") {
+  sc::threading::init();
+  const char *const out = std::getenv("SC_GOLDEN_OUT"); // NOLINT(concurrency-mt-unsafe): nothing else runs yet
+  REQUIRE(out != nullptr);
+  std::string block;
+  const SaveSchema schema = goldenSchema(block);
+  World world;
+  fillGolden(world);
+  const std::vector<std::byte> image = save(world, schema);
+  std::ofstream file{out};
+  for (size_t i = 0; i < image.size(); ++i) {
+    file << static_cast<unsigned>(image[i]) << (i % 24 == 23 ? ",\n" : ",");
+  }
+  file << '\n';
+  REQUIRE(file.good());
+}
+
+TEST_CASE("a save of format 1 keeps loading", "[ecs][save]") {
+  sc::threading::init();
+  const auto image = std::as_bytes(std::span{GOLDEN_SAVE});
+  sc::ecs::internal::SaveHeader header{};
+  REQUIRE(image.size() >= sizeof(header));
+  std::memcpy(&header, image.data(), sizeof(header));
+  CHECK(header.format == 1);
+  CHECK(header.format == sc::ecs::internal::FORMAT_VERSION);
+
+  std::string block;
+  const SaveSchema schema = goldenSchema(block);
+  World world;
+  sc::ecs::relate<GoldenKind>(world, sc::ecs::Cascade::Orphan);
+  const auto loaded = loadWorld(world, schema, image);
+  REQUIRE(loaded.has_value());
+  CHECK(loaded->unusedBlocks.empty());
+  CHECK(loaded->missingBlocks.empty());
+  CHECK(block == "what is not in the world");
+  CHECK(world.global<GoldenClock>().seconds == 12.5);
+
+  // The same world made anew says what every entity has to hold.
+  World made;
+  fillGolden(made);
+  size_t alive = 0;
+  bool same = true;
+  made.each<GoldenPosition>([&](Entity entity, const GoldenPosition &position) {
+    if (made.contains<GoldenGone>(entity)) {
+      same = same && !world.valid(entity);
+      return;
+    }
+    ++alive;
+    same = same && world.valid(entity) && world.contains<GoldenPosition>(entity);
+    if (!same) {
+      return;
+    }
+    same = same && std::as_const(world).get<GoldenPosition>(entity).x == position.x &&
+           std::as_const(world).get<GoldenPosition>(entity).y == 2.0f;
+    same = same && world.contains<GoldenHealth>(entity) == made.contains<GoldenHealth>(entity);
+    if (made.contains<GoldenHealth>(entity)) {
+      same = same && std::as_const(world).get<GoldenHealth>(entity).value ==
+                         std::as_const(made).get<GoldenHealth>(entity).value;
+    }
+    same = same && world.contains<GoldenTag>(entity) == made.contains<GoldenTag>(entity);
+    same = same && world.contains<GoldenLink>(entity) == made.contains<GoldenLink>(entity);
+    same = same && world.contains<GoldenName>(entity) == made.contains<GoldenName>(entity);
+    if (made.contains<GoldenName>(entity)) {
+      same = same && std::as_const(world).get<GoldenName>(entity).text ==
+                         std::as_const(made).get<GoldenName>(entity).text;
+    }
+    same = same && world.contains<sc::ecs::Relation<GoldenKind>>(entity) ==
+                       made.contains<sc::ecs::Relation<GoldenKind>>(entity);
+  });
+  CHECK(same);
+  CHECK(alive != 0);
+  CHECK(world.alive() == alive);
+
+  // What it goes on with: a set in its old area.
+  const Entity next = world.create<GoldenPosition, GoldenHealth>();
+  CHECK(world.valid(next));
 }
 
