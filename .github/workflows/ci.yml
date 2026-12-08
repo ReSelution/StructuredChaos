@@ -22,7 +22,7 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     container:
-      image: fedora:44
+      image: fedora:45
       options: ${{ matrix.container-options }}
     strategy:
       fail-fast: false
@@ -175,7 +175,7 @@ jobs:
     name: format + tidy
     runs-on: ubuntu-24.04
     container:
-      image: fedora:44
+      image: fedora:45
     steps:
       # For actions/checkout and actions/cache, the bare image has none of them.
       - name: Install git, tar and zstd

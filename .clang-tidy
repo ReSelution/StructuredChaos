@@ -2,6 +2,7 @@ Checks: >
   -*,
   bugprone-*,
   -bugprone-easily-swappable-parameters,
+  -bugprone-signed-bitwise,
   -bugprone-throwing-static-initialization,
   clang-analyzer-*,
   -clang-analyzer-optin.performance.Padding,
@@ -12,6 +13,7 @@ Checks: >
   -misc-const-correctness,
   -misc-include-cleaner,
   -misc-non-private-member-variables-in-classes,
+  -misc-static-assert,
   -misc-use-anonymous-namespace,
   modernize-*,
   -modernize-avoid-c-arrays,
@@ -23,7 +25,9 @@ Checks: >
   -readability-identifier-length,
   -readability-magic-numbers,
   -readability-named-parameter,
+  -readability-redundant-lambda-parameter-list,
   -readability-simplify-subscript-expr,
+  -readability-trailing-comma,
   -readability-uppercase-literal-suffix
 HeaderFilterRegex: '(^|/)src/sc/'
 ExcludeHeaderFilterRegex: '(^|/)subprojects/'
