@@ -12,6 +12,7 @@
 #include <memory_resource>
 #include <new>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -282,7 +283,7 @@ TEST_CASE("Heap: an object whose constructor throws is not destroyed", "[memory]
   struct Throwing {
     std::vector<int> *log;
 
-    explicit Throwing(std::vector<int> *log) : log(log) { throw 42; }
+    explicit Throwing(std::vector<int> *log) : log(log) { throw std::runtime_error("Throwing"); }
     ~Throwing() { log->push_back(-1); }
   };
 
@@ -290,7 +291,7 @@ TEST_CASE("Heap: an object whose constructor throws is not destroyed", "[memory]
   sc::Heap heap;
 
   heap.make<Tracked>(&log, 1);
-  CHECK_THROWS_AS(heap.make<Throwing>(&log), int);
+  CHECK_THROWS_AS(heap.make<Throwing>(&log), std::runtime_error);
   heap.make<Tracked>(&log, 2);
 
   heap.reset();

@@ -46,7 +46,7 @@ namespace {
 
     int id;
 
-    TrackedTask(int i) : id(i) {}
+    explicit TrackedTask(int i) : id(i) {}
 
     TrackedTask(const TrackedTask &o) : id(o.id) { copies++; }
     TrackedTask(TrackedTask &&o) noexcept : id(o.id) { moves++; }
@@ -59,7 +59,7 @@ namespace {
 
   struct FastTask {
     int id;
-    FastTask(int i) : id(i) {}
+    explicit FastTask(int i) : id(i) {}
   };
 
   template<typename TaskType>

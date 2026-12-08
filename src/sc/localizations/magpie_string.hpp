@@ -63,7 +63,7 @@ namespace sc {
       return Magpie::MISSING_STRING;
     }
 
-    operator std::string_view() const { return view(); }
+    operator std::string_view() const { return view(); } // NOLINT(misc-explicit-constructor)
 
     [[nodiscard]] constexpr MagpieKey key() const { return m_key; }
     // Each of these looks the text up on its own. If a translation is merged

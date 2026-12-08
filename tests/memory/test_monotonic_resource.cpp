@@ -10,6 +10,7 @@
 #include <memory_resource>
 #include <new>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -403,7 +404,7 @@ TEST_CASE("MonotonicResource: an object whose constructor throws is not destroye
   struct Throwing {
     std::vector<int> *log;
 
-    explicit Throwing(std::vector<int> *log) : log(log) { throw 42; }
+    explicit Throwing(std::vector<int> *log) : log(log) { throw std::runtime_error("Throwing"); }
     ~Throwing() { log->push_back(-1); }
   };
 
@@ -411,7 +412,7 @@ TEST_CASE("MonotonicResource: an object whose constructor throws is not destroye
   sc::MonotonicResource res(1024);
 
   res.make<Tracked>(&log, 1);
-  CHECK_THROWS_AS(res.make<Throwing>(&log), int);
+  CHECK_THROWS_AS(res.make<Throwing>(&log), std::runtime_error);
   res.make<Tracked>(&log, 2);
 
   res.reset();

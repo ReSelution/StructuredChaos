@@ -53,14 +53,15 @@ namespace {
   // The start of every line in a log file: the time of day.
   const std::string TIME = R"(\[\d\d:\d\d:\d\d\] )";
 
+  // Same signatures as sc::stats::Stat, which builds its text in a std::string.
   struct FrameStat {
     static constexpr std::string_view name() { return "Frames"; }
-    static std::string str() { return "60"; }
+    static std::string str() { return "60"; } // NOLINT(modernize-use-string-view)
   };
 
   struct MemoryStat {
     static constexpr std::string_view name() { return "Memory"; }
-    static std::string str() { return "12 MiB"; }
+    static std::string str() { return "12 MiB"; } // NOLINT(modernize-use-string-view)
   };
 
 } // namespace

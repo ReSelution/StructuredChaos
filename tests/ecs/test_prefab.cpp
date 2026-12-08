@@ -54,7 +54,7 @@ namespace {
   };
   struct Throws {
     int32_t value;
-    Throws(int32_t v) : value(v) {} // NOLINT(google-explicit-constructor)
+    Throws(int32_t v) : value(v) {} // NOLINT(misc-explicit-constructor)
     Throws(const Throws &other) : value(other.value) {
       if (value < 0) {
         throw std::runtime_error("copy");

@@ -123,11 +123,11 @@ namespace sc {
 
       std::string pattern = "[";
       pattern += module;
-      pattern += "]";
+      pattern += ']';
       if (!category.empty()) {
         pattern += " [";
         pattern += category;
-        pattern += "]";
+        pattern += ']';
       }
       // The message in the color of its level.
       pattern += ": %^%v%$";

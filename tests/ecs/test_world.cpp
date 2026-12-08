@@ -927,7 +927,7 @@ TEST_CASE("World Components", "[ecs][world]") {
               world.tryEmplace<Velocity>(other, 1.0f, 0.0f);
               break;
             case 1:
-              missed += !world.modify<Named>(other, [](Named &named) { named.name += "m"; });
+              missed += !world.modify<Named>(other, [](Named &named) { named.name += 'm'; });
               world.modify<Velocity>(other, [](Velocity &velocity) { velocity.dy += 1.0f; });
               break;
             default:
@@ -1954,7 +1954,7 @@ TEST_CASE("World Loops Go Through The Entities Of A Model, Whatever Happened Bef
 
 namespace {
 
-  using AllocatorState = sc::ecs::internal::AllocatorState;
+  using sc::ecs::internal::AllocatorState;
 
   // Something of everything: entities of the common and of two other areas,
   // some of them destroyed, on more than one page.

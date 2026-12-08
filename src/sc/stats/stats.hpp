@@ -12,7 +12,7 @@ namespace sc::stats {
   template<FixedString Name, typename ChaosTracker, bool AllowReset = true>
   class Stat : public IStat {
     // Only used when stats are enabled.
-    static inline typename ChaosTracker::Storage s_storage{Name.text()};
+    static inline ChaosTracker::Storage s_storage{Name.text()};
 
   public:
     static void record(auto &&...args) {
