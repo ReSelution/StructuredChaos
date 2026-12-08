@@ -145,8 +145,9 @@ namespace sc::ecs {
   // components yet. A prefab that does not exist gets an entity without components.
   // If a copy or a hook throws, the entities made go again.
   //
-  // made must be as long as prefabs, and an entity must not be twice in prefabs. As
-  // World::emplace for what may run next to it.
+  // made must be as long as prefabs, and an entity must not be twice in prefabs.
+  // Nothing may run next to it, as the entities may have to go again; in a system,
+  // parallel or not, the other one below is the way.
   template<typename... Components>
   void instantiate(World &world, std::span<const Entity> prefabs, std::span<Entity> made) {
     assert(prefabs.size() == made.size());
@@ -170,7 +171,8 @@ namespace sc::ecs {
   // The same for a system: From is a query that takes these components as const, or the
   // world where nothing runs next to it, and the entities exist right away, with their
   // components there once the stage is over. Nothing goes again if something throws:
-  // what was recorded happens.
+  // what was recorded happens. Threads of a parallel loop may do this next to each
+  // other, each with its own made.
   template<typename... Components, typename From>
   void instantiate(const From &from, const Commands &commands, std::span<const Entity> prefabs,
                    std::span<Entity> made) {

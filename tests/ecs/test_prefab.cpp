@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -247,4 +248,49 @@ TEST_CASE("a system copies a group through Commands", "[ecs][prefab]") {
   CHECK(std::as_const(world).get<Mesh>(made[0]).id == 1);
   CHECK(std::as_const(world).get<Aim>(made[0]).at == made[1]);
   CHECK(std::as_const(world).get<Aim>(made[1]).at == group.outside);
+}
+
+TEST_CASE("the threads of a parallel loop copy groups next to each other", "[ecs][prefab]") {
+  sc::threading::init();
+  struct Spawner {
+    uint32_t place;
+  };
+  static constexpr uint32_t COUNT = 5000;
+  World world;
+  sc::ecs::relate<ChildOf>(world, sc::ecs::Cascade::Destroy);
+  const Entity outside = world.create();
+  const Entity body = world.create();
+  const Entity arm = world.create();
+  world.emplace<Mesh>(body, 1);
+  world.emplace<Aim>(body, arm);
+  world.emplace<Mesh>(arm, 2);
+  world.emplace<Aim>(arm, outside);
+  world.emplace<Parent>(arm, body);
+  for (uint32_t place = 0; place < COUNT; ++place) {
+    world.emplace<Spawner>(world.create(), place);
+  }
+
+  const std::array group{body, arm};
+  std::vector<std::array<Entity, 2>> made(COUNT);
+  sc::ecs::Scheduler scheduler;
+  scheduler.addParallel(
+      [&](Commands commands, sc::ecs::Query<const Mesh, const Aim, const Parent> query, const Spawner &spawner) {
+        instantiate<Mesh, Aim, Parent>(query, commands, group, made[spawner.place]);
+      });
+  scheduler.run(world);
+
+  std::set<Entity> distinct;
+  bool same = true;
+  for (const std::array<Entity, 2> &copy: made) {
+    distinct.insert(copy.begin(), copy.end());
+    same = same && std::as_const(world).get<Mesh>(copy[0]).id == 1 && std::as_const(world).get<Mesh>(copy[1]).id == 2;
+    same = same && std::as_const(world).get<Aim>(copy[0]).at == copy[1];
+    same = same && std::as_const(world).get<Aim>(copy[1]).at == outside;
+    same = same && std::as_const(world).get<Parent>(copy[1]).target == copy[0];
+    same = same && std::as_const(world).get<Children>(copy[0]).sources == std::vector{copy[1]};
+  }
+  CHECK(same);
+  CHECK(distinct.size() == size_t{COUNT} * 2);
+  // Nothing of the copies in the group they came from.
+  CHECK(std::as_const(world).get<Children>(body).sources == std::vector{arm});
 }
