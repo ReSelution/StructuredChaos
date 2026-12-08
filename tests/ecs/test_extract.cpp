@@ -3,12 +3,11 @@
 
 #include <array>
 #include <atomic>
-#include <mutex>
-#include <set>
-#include <optional>
-#include <span>
-
 #include <cstdint>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>

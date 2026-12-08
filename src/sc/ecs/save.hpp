@@ -652,7 +652,8 @@ namespace sc::ecs::internal {
     static_assert(!std::is_pointer_v<Inner> && !std::is_member_pointer_v<Inner>,
                   "sc::ecs: reflect: a pointer means nothing to a later run; use custom");
     warnIfOnlySize<Inner>();
-    const uint64_t offset = base + uint64_t{reinterpret_cast<uintptr_t>(&member) - reinterpret_cast<uintptr_t>(&object)};
+    const uint64_t offset =
+        base + uint64_t{reinterpret_cast<uintptr_t>(&member) - reinterpret_cast<uintptr_t>(&object)};
     std::string path = prefix + std::string{name};
     members.push_back({.path = path,
                        .name = std::string{name},
@@ -735,7 +736,8 @@ namespace sc::ecs::internal {
       if (found == saved.end()) {
         say(member.path + ": not in the save");
       } else if (found->offset != member.offset) {
-        say(member.path + ": offset " + std::to_string(member.offset) + ", in the save " + std::to_string(found->offset));
+        say(member.path + ": offset " + std::to_string(member.offset) + ", in the save " +
+            std::to_string(found->offset));
       } else if (found->size != member.size) {
         say(member.path + ": " + std::to_string(member.size) + " bytes, in the save " + std::to_string(found->size));
       } else if (found->kind != member.kind) {
@@ -763,7 +765,8 @@ namespace sc::ecs::internal {
   inline constexpr bool isStdArray<std::array<E, N>> = true;
   // What can be bound member by member, whether just bytes or not.
   template<typename T>
-  inline constexpr bool canBind = std::is_aggregate_v<T> && !std::is_empty_v<T> && !HasTupleSize<T> && !std::is_array_v<T>;
+  inline constexpr bool canBind =
+      std::is_aggregate_v<T> && !std::is_empty_v<T> && !HasTupleSize<T> && !std::is_array_v<T>;
 
   template<typename T>
   void writeMember(const T &value, SaveWriter &writer);
@@ -794,7 +797,8 @@ namespace sc::ecs::internal {
       writer.putEntities(value);
     } else if constexpr (isStdVector<T>) {
       using Element = T::value_type;
-      static_assert(!std::is_same_v<Element, bool>, "sc::ecs: reflect: vector<bool> has no elements to save; use custom");
+      static_assert(!std::is_same_v<Element, bool>,
+                    "sc::ecs: reflect: vector<bool> has no elements to save; use custom");
       writer.put<uint64_t>(value.size());
       if constexpr (std::is_trivially_copyable_v<Element> && !canBind<Element>) {
         writer.putBytes(std::as_bytes(std::span{value}));
@@ -902,10 +906,11 @@ namespace sc::ecs::internal {
     std::vector<LayoutMember> members;
     const auto addOne = [&](const auto &member) {
       using Member = std::remove_cvref_t<decltype(member)>;
-      members.push_back({.offset = uint64_t{reinterpret_cast<uintptr_t>(&member) - reinterpret_cast<uintptr_t>(&object)},
-                         .size = sizeof(Member),
-                         .alignment = alignof(Member),
-                         .kind = layoutKind<std::remove_all_extents_t<Member>>()});
+      members.push_back(
+          {.offset = uint64_t{reinterpret_cast<uintptr_t>(&member) - reinterpret_cast<uintptr_t>(&object)},
+           .size = sizeof(Member),
+           .alignment = alignof(Member),
+           .kind = layoutKind<std::remove_all_extents_t<Member>>()});
     };
     // NOLINTNEXTLINE(clang-analyzer-core.CallAndMessage): only addresses are taken
     (addOne(each), ...);
@@ -1405,9 +1410,7 @@ namespace sc::ecs {
   struct MemberName {
     char text[N]{};
     // NOLINTNEXTLINE(*-explicit-*, *-avoid-c-arrays): what a string literal gives
-    consteval MemberName(const char (&from)[N]) {
-      std::copy_n(from, N, text);
-    }
+    consteval MemberName(const char (&from)[N]) { std::copy_n(from, N, text); }
   };
 
   template<MemberName NAME_OF>
@@ -1525,18 +1528,17 @@ namespace sc::ecs {
         static constexpr auto OLD = internal::memberNames<Old>();
         static constexpr auto NOW = internal::memberNames<T>();
         static constexpr std::array<std::string_view, sizeof...(Drops)> DROPPED{Drops::NAME...};
-        static_assert(std::ranges::all_of(DROPPED, [](std::string_view name) {
-                        return internal::nameIndex(OLD, name) != OLD.size();
-                      }),
+        static_assert(std::ranges::all_of(
+                          DROPPED, [](std::string_view name) { return internal::nameIndex(OLD, name) != OLD.size(); }),
                       "sc::ecs: migrateByName: drop of a member the old type does not have");
-        static_assert(std::ranges::all_of(DROPPED, [](std::string_view name) {
-                        return internal::nameIndex(NOW, name) == NOW.size();
-                      }),
+        static_assert(std::ranges::all_of(
+                          DROPPED, [](std::string_view name) { return internal::nameIndex(NOW, name) == NOW.size(); }),
                       "sc::ecs: migrateByName: drop of a member the type still has");
-        static_assert(std::ranges::all_of(OLD, [](std::string_view name) {
-                        return internal::nameIndex(NOW, name) != NOW.size() ||
-                               internal::nameIndex(DROPPED, name) != DROPPED.size();
-                      }),
+        static_assert(std::ranges::all_of(OLD,
+                                          [](std::string_view name) {
+                                            return internal::nameIndex(NOW, name) != NOW.size() ||
+                                                   internal::nameIndex(DROPPED, name) != DROPPED.size();
+                                          }),
                       "sc::ecs: migrateByName: a member of the old type would be lost: name it with drop, or if it "
                       "was renamed, write the function");
         return migrate<Old>(from, [](const Old &old) {
@@ -1565,7 +1567,7 @@ namespace sc::ecs {
         const auto *const object = reinterpret_cast<const T *>(storage);
         std::vector<internal::LayoutMember> list;
         (list.push_back({.offset = uint64_t{reinterpret_cast<uintptr_t>(&(object->*members)) -
-                                           reinterpret_cast<uintptr_t>(storage)},
+                                            reinterpret_cast<uintptr_t>(storage)},
                          .size = sizeof(Members),
                          .alignment = alignof(Members),
                          .kind = internal::layoutKind<std::remove_all_extents_t<Members>>()}),
@@ -1863,8 +1865,8 @@ namespace sc::ecs {
     // for one component is damaged. Name the last one directly: an alias of an
     // alias is refused. Not for readSaveBlock, which knows no schema.
     void alias(std::string oldName, std::string newName) {
-      if (oldName.empty() || newName.empty() || oldName == newName || hasName(oldName) ||
-          m_dropped.contains(oldName) || m_aliases.contains(newName)) {
+      if (oldName.empty() || newName.empty() || oldName == newName || hasName(oldName) || m_dropped.contains(oldName) ||
+          m_aliases.contains(newName)) {
         throw std::logic_error("sc::ecs: an alias of a name in use");
       }
       if (std::ranges::any_of(m_aliases, [&](const auto &each) { return each.second == oldName; })) {
@@ -1920,7 +1922,7 @@ namespace sc::ecs {
   private:
     friend class WorldSaver;
     friend std::expected<LoadReport, LoadFailure> loadWorld(World &, const SaveSchema &, std::span<const std::byte>,
-                                                    std::span<const io::Codec *const>, size_t);
+                                                            std::span<const io::Codec *const>, size_t);
 
     void addBlock(std::string name, uint32_t version, std::function<void(SaveWriter &)> write,
                   std::function<void(SaveReader &)> read) {
@@ -2464,8 +2466,8 @@ namespace sc::ecs {
       for (size_t i = 0; i < m_copies.size(); ++i) {
         const internal::SavedColumn &entry = *m_schema.m_entries[i];
         if (entry.copyMask) {
-          m_copiedBytes += entry.copy(world, m_numbers, m_copies[i], goesOn && m_tracked[i] ? &m_since : nullptr, view,
-                                     m_spare[i]);
+          m_copiedBytes +=
+              entry.copy(world, m_numbers, m_copies[i], goesOn && m_tracked[i] ? &m_since : nullptr, view, m_spare[i]);
         } else {
           m_copies[i].clear();
         }
@@ -2802,8 +2804,8 @@ namespace sc::ecs {
     // Every number the meta block holds, for the room writeTo asks for.
     [[nodiscard]] size_t metaBytesAtMost() const {
       size_t bytes = (internal::SECTION_COUNT * ((2 * sizeof(uint32_t)) + sizeof(uint64_t))) + (2 * sizeof(uint64_t)) +
-                     (m_state.pages.size() * sizeof(uint32_t)) +
-                     (m_state.owners.size() * sizeof(uint16_t)) + (m_state.generations.size() * sizeof(uint32_t));
+                     (m_state.pages.size() * sizeof(uint32_t)) + (m_state.owners.size() * sizeof(uint16_t)) +
+                     (m_state.generations.size() * sizeof(uint32_t));
       for (const AllocatorArea &area: m_state.areas) {
         bytes += (2 * sizeof(uint32_t)) + sizeof(uint64_t) + (area.free.size() * sizeof(uint32_t));
       }
@@ -3217,14 +3219,12 @@ namespace sc::ecs::internal {
     template<typename Read>
     [[nodiscard]] static std::expected<void, LoadFailure> read(const BlockPlace &block,
                                                                std::span<const io::Codec *const> codecs, Read &read) {
-      const auto failed = [&](LoadError error) {
-        return std::unexpected(LoadFailure{error, std::string{block.name}});
-      };
+      const auto failed = [&](LoadError error) { return std::unexpected(LoadFailure{error, std::string{block.name}}); };
       if (hashOf(block.packed) != block.head.hash) {
         return failed(LoadError::Damaged);
       }
-      const auto found = std::ranges::find_if(
-          codecs, [&](const io::Codec *codec) { return codec->id() == block.head.codec; });
+      const auto found =
+          std::ranges::find_if(codecs, [&](const io::Codec *codec) { return codec->id() == block.head.codec; });
       if (found == codecs.end()) {
         return failed(LoadError::UnknownCodec);
       }
@@ -3779,9 +3779,8 @@ namespace sc::ecs {
           return Failed{std::in_place, LoadError::ComponentMismatch, name};
         }
         if (asBytes && global->layoutHash != 0) {
-          const auto layout = std::ranges::find(globalLayouts, name, [](const auto &each) -> const std::string & {
-            return each.first;
-          });
+          const auto layout = std::ranges::find(globalLayouts, name,
+                                                [](const auto &each) -> const std::string & { return each.first; });
           if (layout != globalLayouts.end() && layout->second != global->layoutHash &&
               !std::ranges::contains(global->acceptedHashes, layout->second)) {
             return mismatch(name, layout->second, global->layoutHash, global->layoutMembers);

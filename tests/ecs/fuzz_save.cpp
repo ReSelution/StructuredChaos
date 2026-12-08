@@ -7,8 +7,9 @@
 #include <cstring>
 #include <vector>
 
-#include "save_repair.hpp"
 #include "sc/threading/threading.hpp"
+
+#include "save_repair.hpp"
 
 // NOLINTNEXTLINE(readability-identifier-naming): as libFuzzer calls it
 extern "C" int LLVMFuzzerInitialize(int *, char ***) {
@@ -36,8 +37,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   for (size_t i = 0; i + 4 <= size; i += 4) {
     uint16_t place = 0;
     std::memcpy(&place, data + i, sizeof(place));
-    const size_t at = (data[i + 2] & 1u) != 0 ? place % image.size()
-                                              : metaAt + (place % (image.size() - metaAt));
+    const size_t at = (data[i + 2] & 1u) != 0 ? place % image.size() : metaAt + (place % (image.size() - metaAt));
     image[at] = static_cast<std::byte>(data[i + 3]);
   }
   sc::ecs::test::repairChecksums(image);

@@ -12,7 +12,6 @@
 #include <cstring>
 #include <expected>
 #include <filesystem>
-#include <type_traits>
 #include <fstream>
 #include <latch>
 #include <new>
@@ -21,8 +20,9 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <system_error>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -1094,8 +1094,7 @@ TEST_CASE("sections of the meta block", "[ecs][save]") {
     CHECK(loadWorld(to, schema, forged.image()).has_value());
   }
   SECTION("the others not") {
-    forged.leftOutSection =
-        GENERATE(internal::SECTION_ALLOCATOR, internal::SECTION_TABLE, internal::SECTION_FRAMES);
+    forged.leftOutSection = GENERATE(internal::SECTION_ALLOCATOR, internal::SECTION_TABLE, internal::SECTION_FRAMES);
     CHECK(loadWorld(to, schema, forged.image()).error() == LoadError::Damaged);
   }
   SECTION("none twice") {
@@ -1176,8 +1175,7 @@ TEST_CASE("sizes in a custom frame made on purpose are refused", "[ecs][save]") 
   sc::threading::init();
   SaveSchema schema;
   schema.custom<Health>(
-      "test/health", 1, [](const Health &, sc::ecs::SaveWriter &) {},
-      [](sc::ecs::SaveReader &) { return Health{}; });
+      "test/health", 1, [](const Health &, sc::ecs::SaveWriter &) {}, [](sc::ecs::SaveReader &) { return Health{}; });
   // All zero, a size 0 for each of the components, fills it to the byte.
   ForgedSave forged;
   forged.kind = sc::ecs::internal::KIND_CUSTOM;
@@ -2395,7 +2393,9 @@ TEST_CASE("a write job counts as on its way from the call on", "[ecs][save]") {
     checkSameWorld(from, to, living);
   }
   SECTION("until it is gone") {
-    { auto job = saver.writeJob(path); }
+    {
+      auto job = saver.writeJob(path);
+    }
     CHECK_FALSE(saver.writing());
     CHECK_FALSE(std::filesystem::exists(path));
   }
@@ -2405,10 +2405,8 @@ TEST_CASE("a write job counts as on its way from the call on", "[ecs][save]") {
     sc::ecs::Scheduler scheduler;
     scheduler.add([&](sc::ecs::Tasks tasks) {
       if (!std::exchange(spawned, true)) {
-        static_cast<void>(tasks.spawn(saver.writeJob(path),
-                                      [&](std::expected<size_t, std::error_code> result, sc::ecs::Commands) {
-                                        written = result.has_value();
-                                      }));
+        static_cast<void>(tasks.spawn(saver.writeJob(path), [&](std::expected<size_t, std::error_code> result,
+                                                                sc::ecs::Commands) { written = result.has_value(); }));
       }
     });
     while (!written) {
@@ -2715,8 +2713,7 @@ TEST_CASE("a block holds what is not in the world", "[ecs][save]") {
           const auto bytes = reader.getBytes(reader.left());
           read.assign(bytes.begin(), bytes.end());
         });
-    many.block(
-        "test/empty", 1, [](sc::ecs::SaveWriter &) {}, [&](sc::ecs::SaveReader &) { ++calls; });
+    many.block("test/empty", 1, [](sc::ecs::SaveWriter &) {}, [&](sc::ecs::SaveReader &) { ++calls; });
     const std::vector<std::byte> image = save(from, many);
     CHECK(image.size() < large.size() / 2);
     World to;
@@ -2835,8 +2832,7 @@ TEST_CASE("a read function of a block has to take all of it", "[ecs][save]") {
   sc::threading::init();
   const auto loadedWith = [](auto read) {
     SaveSchema schema;
-    schema.block(
-        "test/block", 1, [](sc::ecs::SaveWriter &writer) { writer.put<uint32_t>(1); }, std::move(read));
+    schema.block("test/block", 1, [](sc::ecs::SaveWriter &writer) { writer.put<uint32_t>(1); }, std::move(read));
     World from;
     World to;
     return loadWorld(to, schema, save(from, schema));
@@ -2879,9 +2875,8 @@ TEST_CASE("readSaveBlock reads a block without the world", "[ecs][save]") {
     CHECK(loadWorld(to, schema, image).has_value());
   }
   SECTION("none of the name") {
-    const auto found = sc::ecs::readSaveBlock(image, "test/none", [](sc::ecs::SaveReader &) {
-      FAIL("read of a block the save has not");
-    });
+    const auto found = sc::ecs::readSaveBlock(image, "test/none",
+                                              [](sc::ecs::SaveReader &) { FAIL("read of a block the save has not"); });
     REQUIRE(found.has_value());
     CHECK_FALSE(*found);
   }
@@ -2905,9 +2900,8 @@ TEST_CASE("readSaveBlock reads a block without the world", "[ecs][save]") {
   }
   SECTION("a damaged one") {
     image[endOfBlocks(image) - 1] ^= std::byte{1};
-    const auto found = sc::ecs::readSaveBlock(image, "test/preview", [](sc::ecs::SaveReader &reader) {
-      reader.skip(reader.left());
-    });
+    const auto found =
+        sc::ecs::readSaveBlock(image, "test/preview", [](sc::ecs::SaveReader &reader) { reader.skip(reader.left()); });
     CHECK(found.error() == LoadError::Damaged);
     // The one in front of it is whole.
     uint32_t value = 0;
@@ -2965,9 +2959,7 @@ TEST_CASE("a layout shows what the size cannot", "[ecs][save]") {
   const std::vector<std::byte> image = save(from, before);
   World to;
 
-  SECTION("the same loads") {
-    CHECK(loadWorld(to, before, image).has_value());
-  }
+  SECTION("the same loads") { CHECK(loadWorld(to, before, image).has_value()); }
   SECTION("members that changed places") {
     SaveSchema now;
     now.bytes<LayoutSwapped>("test/layout", 1).layout(&LayoutSwapped::x, &LayoutSwapped::y);
@@ -3170,8 +3162,8 @@ TEST_CASE("a save of format 1 keeps loading", "[ecs][save]") {
     same = same && world.contains<GoldenLink>(entity) == made.contains<GoldenLink>(entity);
     same = same && world.contains<GoldenName>(entity) == made.contains<GoldenName>(entity);
     if (made.contains<GoldenName>(entity)) {
-      same = same && std::as_const(world).get<GoldenName>(entity).text ==
-                         std::as_const(made).get<GoldenName>(entity).text;
+      same =
+          same && std::as_const(world).get<GoldenName>(entity).text == std::as_const(made).get<GoldenName>(entity).text;
     }
     same = same && world.contains<sc::ecs::Relation<GoldenKind>>(entity) ==
                        made.contains<sc::ecs::Relation<GoldenKind>>(entity);
@@ -3229,7 +3221,8 @@ TEST_CASE("an alias takes the old name of a save", "[ecs][save]") {
     CHECK(std::as_const(to).get<Health>(unit).value == 9);
     CHECK(to.global<GameClock>().seconds == 7.0);
     CHECK(blockValue == 5);
-    CHECK(sc::ecs::indexOf(to.create<Position, Health>()) >> sc::ecs::PAGE_BITS == sc::ecs::indexOf(unit) >> sc::ecs::PAGE_BITS);
+    CHECK(sc::ecs::indexOf(to.create<Position, Health>()) >> sc::ecs::PAGE_BITS ==
+          sc::ecs::indexOf(unit) >> sc::ecs::PAGE_BITS);
     // Saved again, it holds the new names.
     World again;
     SaveSchema plain;
@@ -3435,7 +3428,9 @@ TEST_CASE("warm fetches the memory of the next snapshot", "[ecs][save]") {
     CHECK(saver.snapshot(world));
   }
   SECTION("gone without having run") {
-    { auto job = saver.warmJob(world); }
+    {
+      auto job = saver.warmJob(world);
+    }
     CHECK_FALSE(saver.writing());
     CHECK(saver.warmPages() == 0);
     CHECK(saver.snapshot(world));
@@ -3600,7 +3595,8 @@ TEST_CASE("reflect looks into structs and arrays", "[ecs][save]") {
   before.reflect<ReflectOuter>("test/reflect", 1);
   World from;
   const Entity entity = from.create();
-  from.emplace<ReflectOuter>(entity, ReflectOuter{.small = 1, .inner = {.a = 2.0f, .b = 3}, .array = {4.0f, 5.0f, 6.0f}, .inners = {}});
+  from.emplace<ReflectOuter>(
+      entity, ReflectOuter{.small = 1, .inner = {.a = 2.0f, .b = 3}, .array = {4.0f, 5.0f, 6.0f}, .inners = {}});
   const std::vector<std::byte> image = save(from, before);
 
   SECTION("the same") {
@@ -3690,11 +3686,8 @@ TEST_CASE("migrateByName copies what has the same name", "[ecs][save]") {
   old.reflect<ByNameOld>("test/name", 1);
   World from;
   const Entity entity = from.create();
-  from.emplace<ByNameOld>(entity, ByNameOld{.x = 1.0f,
-                                            .y = 2.0f,
-                                            .gone = 3,
-                                            .inner = {.a = 4.0f, .b = 5.0f},
-                                            .list = {6.0f, 7.0f}});
+  from.emplace<ByNameOld>(
+      entity, ByNameOld{.x = 1.0f, .y = 2.0f, .gone = 3, .inner = {.a = 4.0f, .b = 5.0f}, .list = {6.0f, 7.0f}});
   const std::vector<std::byte> image = save(from, old);
   SaveSchema now;
   now.reflect<ByNameNow>("test/name", 2).migrateByName<ByNameOld>(1, sc::ecs::drop<"gone">);
@@ -4295,14 +4288,14 @@ TEST_CASE("reflect makes the functions of a struct that is not just bytes", "[ec
   const Entity entity = from.create();
   const Entity gone = from.create();
   from.emplace<Temporary>(gone);
-  from.emplace<GeneratedUnit>(
-      entity, GeneratedUnit{.name = "a name that is too long for a small string",
-                            .speed = 2.5f,
-                            .items = {1, 2, 3},
-                            .friends = {gone, entity},
-                            .inner = {.label = "inner", .value = 7},
-                            .inners = {GeneratedInner{.label = "first", .value = 8}, GeneratedInner{.label = "", .value = 9}},
-                            .pair = {"left", "right"}});
+  from.emplace<GeneratedUnit>(entity, GeneratedUnit{.name = "a name that is too long for a small string",
+                                                    .speed = 2.5f,
+                                                    .items = {1, 2, 3},
+                                                    .friends = {gone, entity},
+                                                    .inner = {.label = "inner", .value = 7},
+                                                    .inners = {GeneratedInner{.label = "first", .value = 8},
+                                                               GeneratedInner{.label = "", .value = 9}},
+                                                    .pair = {"left", "right"}});
   const std::vector<std::byte> image = save(from, schema);
   World to;
 

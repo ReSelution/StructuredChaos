@@ -924,7 +924,9 @@ namespace sc::ecs {
 
     // See EntityAllocator::mirrorPages and mirrorGeneration, and Extractor.
     [[nodiscard]] bool mirrorPages(const World &from) { return m_entities.mirrorPages(from.m_entities); }
-    void mirrorGeneration(const World &from, uint32_t place) noexcept { m_entities.mirrorGeneration(from.m_entities, place); }
+    void mirrorGeneration(const World &from, uint32_t place) noexcept {
+      m_entities.mirrorGeneration(from.m_entities, place);
+    }
     void warmMirror(uint32_t number) { m_entities.warmMirror(number); }
 
     // The generations of a page of the world, by slot.

@@ -60,9 +60,7 @@ TEST_CASE("an entity takes what it lacks from its prefab", "[ecs][inherit]") {
     world.erase<Stats>(entity);
     CHECK(inheritedOf<Stats>(world, entity)->speed == 5.0f);
   }
-  SECTION("nothing if nobody has it") {
-    CHECK(inheritedOf<Armor>(world, entity) == nullptr);
-  }
+  SECTION("nothing if nobody has it") { CHECK(inheritedOf<Armor>(world, entity) == nullptr); }
   SECTION("a prefab of a prefab") {
     const Entity base = world.create();
     world.emplace<Armor>(base, 3);

@@ -147,7 +147,7 @@ namespace compare {
 
   // Reads and writes every byte of the component.
   inline void spin(Transform &transform) {
-    for (float &value : transform.matrix) {
+    for (float &value: transform.matrix) {
       value = value * 0.5f + DT;
     }
   }
@@ -170,7 +170,8 @@ namespace compare {
   }
 
   // One of several components that entities have in varying combinations.
-  template <size_t Index> struct Extra {
+  template<size_t Index>
+  struct Extra {
     float value;
   };
   constexpr size_t EXTRA_COUNT = 8;
@@ -183,7 +184,8 @@ namespace compare {
   }
 
   // Calls the function with every Extra component of the combination.
-  template <typename Function> void for_each_extra(uint32_t combination, Function &&function) {
+  template<typename Function>
+  void for_each_extra(uint32_t combination, Function &&function) {
     [&]<size_t... Index>(std::index_sequence<Index...>) {
       ((((combination >> Index) & 1u) != 0 ? function(Extra<Index>{}) : void()), ...);
     }(std::make_index_sequence<EXTRA_COUNT>{});
@@ -200,7 +202,7 @@ namespace compare {
   }
 
   // One fresh world per run of a sample, built outside the timing.
-  template <typename World, typename... Args>
+  template<typename World, typename... Args>
   std::vector<std::unique_ptr<World>> make_worlds(int count, Args &&...args) {
     std::vector<std::unique_ptr<World>> worlds;
     worlds.reserve(static_cast<size_t>(count));
@@ -367,7 +369,8 @@ namespace compare {
   //   void weigh()               weigh for every entity
   //   void drop()                drop for every entity
   // All of them on one thread.
-  template <typename World> void run_heavy() {
+  template<typename World>
+  void run_heavy() {
     BENCHMARK_ADVANCED(name::serial(name::CREATE_HEAVY))(Catch::Benchmark::Chronometer meter) {
       auto worlds = make_worlds<World>(meter.runs());
       meter.measure([&](int run) {
@@ -392,10 +395,10 @@ namespace compare {
       entities.push_back(world.spawn());
     }
     BENCHMARK(name::serial(name::ADD_REMOVE_HEAVY)) {
-      for (const auto &entity : entities) {
+      for (const auto &entity: entities) {
         world.add_health(entity);
       }
-      for (const auto &entity : entities) {
+      for (const auto &entity: entities) {
         world.remove_health(entity);
       }
     };
@@ -430,7 +433,8 @@ namespace compare {
   //   void remove_timer(Handle)
   //   void frame()               integrate, regenerate and tick for every entity that has the components
   // The changes are the same for every library, in number and order.
-  template <typename World> SteadyTimes run_steady(World &world) {
+  template<typename World>
+  SteadyTimes run_steady(World &world) {
     struct Slot {
       typename World::Handle entity;
       bool timed;
@@ -502,7 +506,7 @@ namespace compare {
 
   // The world before the first frame: count entities, Velocity on a random
   // half of them, which moving records.
-  template <typename World>
+  template<typename World>
   std::vector<typename World::Handle> spawn_churn(World &world, size_t count, std::mt19937 &random,
                                                   std::vector<uint8_t> &moving) {
     std::vector<typename World::Handle> entities;
@@ -520,7 +524,8 @@ namespace compare {
 
   // Times every frame: change, the changes of the frame, then frame, the
   // systems.
-  template <typename Change, typename Frame> ChurnTimes time_churn(Change &&change, Frame &&frame) {
+  template<typename Change, typename Frame>
+  ChurnTimes time_churn(Change &&change, Frame &&frame) {
     std::vector<double> changing;
     std::vector<double> iterating;
     std::vector<double> frames;
@@ -559,7 +564,8 @@ namespace compare {
   //   Health
   // The changes are made one after the other, right away. ENTITY_COUNT
   // entities or, for CHURN_LARGE_WORLD, PARALLEL_ENTITY_COUNT.
-  template <typename World> ChurnTimes run_churn(World &world, double percent, size_t count = ENTITY_COUNT) {
+  template<typename World>
+  ChurnTimes run_churn(World &world, double percent, size_t count = ENTITY_COUNT) {
     std::mt19937 random{42};
     std::vector<uint8_t> moving;
     const auto entities = spawn_churn(world, count, random, moving);
@@ -587,7 +593,8 @@ namespace compare {
   //   void frame()                 the systems of run_churn, each spread over the threads
   // The entities a frame picks are those of run_churn; picked twice is not
   // picked, as two changes of one entity undo each other.
-  template <typename World> ChurnTimes run_churn_parallel(World &world, double percent, size_t count = ENTITY_COUNT) {
+  template<typename World>
+  ChurnTimes run_churn_parallel(World &world, double percent, size_t count = ENTITY_COUNT) {
     std::mt19937 random{42};
     std::vector<uint8_t> moving;
     spawn_churn(world, count, random, moving);
@@ -597,7 +604,7 @@ namespace compare {
     chosen.reserve(changes);
     ChurnTimes times = time_churn(
         [&] {
-          for (const size_t i : chosen) {
+          for (const size_t i: chosen) {
             moving[i] ^= picked[i];
             picked[i] = 0;
           }
@@ -610,7 +617,7 @@ namespace compare {
           world.change(picked.data(), moving.data());
         },
         [&] { world.frame(); });
-    for (const size_t i : chosen) {
+    for (const size_t i: chosen) {
       moving[i] ^= picked[i];
       picked[i] = 0;
     }
@@ -702,7 +709,8 @@ namespace compare {
   // the purge (with the delay, mi_collect left 8 to 33 % more resident) and
   // not never, as NEVER_PURGE has it for the times. Each row runs in a
   // process of its own, so the change stays there.
-  template <typename Build> void report_memory(const char *row, Build &&build) {
+  template<typename Build>
+  void report_memory(const char *row, Build &&build) {
     mi_option_set(mi_option_purge_delay, 0);
     mi_collect(true);
     const size_t before = resident_memory();
@@ -715,7 +723,8 @@ namespace compare {
   // A world of a library as the benchmarks build it, filled by one of its
   // fill functions. The handles the benchmarks keep are not the library's and
   // are dropped before the memory is read.
-  template <typename World, typename Fill> void report_memory(const char *row, size_t count, Fill &&fill) {
+  template<typename World, typename Fill>
+  void report_memory(const char *row, size_t count, Fill &&fill) {
     report_memory(row, [&] {
       auto world = std::make_unique<World>(count);
       std::invoke(fill, *world);
@@ -725,7 +734,8 @@ namespace compare {
   }
 
   // The world of run_heavy, of which 32 MB are the components themselves.
-  template <typename World> void report_heavy_memory() {
+  template<typename World>
+  void report_heavy_memory() {
     report_memory(memory::HEAVY, [] {
       auto world = std::make_unique<World>();
       for (size_t i = 0; i < ENTITY_COUNT; ++i) {
@@ -737,7 +747,8 @@ namespace compare {
 
   // The world of run_steady once it has been in use: what the entities that
   // came and went have left behind counts as well.
-  template <typename Steady> void report_steady_memory() {
+  template<typename Steady>
+  void report_steady_memory() {
     report_memory(memory::STEADY, [] {
       auto steady = std::make_unique<Steady>();
       run_steady(*steady);

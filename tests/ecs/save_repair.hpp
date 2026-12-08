@@ -109,8 +109,8 @@ namespace sc::ecs::test {
       detail::repairBlocks(image, header);
     }
     std::memcpy(image.data(), &header, sizeof(header));
-    header.headerHash = internal::hashOf(image.subspan(internal::HEADER_HASHED_FROM,
-                                                       static_cast<size_t>(header.headerBytes) - internal::HEADER_HASHED_FROM));
+    header.headerHash = internal::hashOf(image.subspan(
+        internal::HEADER_HASHED_FROM, static_cast<size_t>(header.headerBytes) - internal::HEADER_HASHED_FROM));
     std::memcpy(image.data(), &header, sizeof(header));
   }
 

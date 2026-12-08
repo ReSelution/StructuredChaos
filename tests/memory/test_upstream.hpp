@@ -33,7 +33,7 @@ public:
   size_t lastAlignment = 0;
 
   ~TrackingUpstream() override {
-    for (auto &[ptr, info] : m_live) {
+    for (auto &[ptr, info]: m_live) {
       ::operator delete(info.raw, std::align_val_t(info.alignment * 2));
     }
   }
@@ -47,7 +47,7 @@ public:
   [[nodiscard]] bool owns(const void *ptr) const {
     std::lock_guard lock(m_mutex);
     auto addr = reinterpret_cast<uintptr_t>(ptr);
-    for (const auto &[start, info] : m_live) {
+    for (const auto &[start, info]: m_live) {
       auto begin = reinterpret_cast<uintptr_t>(start);
       if (addr >= begin && addr < begin + info.size) {
         return true;

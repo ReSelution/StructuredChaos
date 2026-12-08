@@ -160,7 +160,7 @@ namespace sc::ecs {
           m_target.mirrorGeneration(from, static_cast<uint32_t>(place));
           [&]<size_t... Is>(std::index_sequence<Is...>) {
             ((bytes += std::get<Is>(targets).mirrorPage(std::get<Is>(sources), numbers[place], since[Is],
-                                                                m_target.pageGenerations(numbers[place]))),
+                                                        m_target.pageGenerations(numbers[place]))),
              ...);
           }(std::index_sequence_for<Components...>{});
         }

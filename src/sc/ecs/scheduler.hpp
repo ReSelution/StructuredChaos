@@ -26,9 +26,8 @@
 #include "sc/threading/threading.hpp"
 #include "sc/util/macros.hpp"
 
-#include "inherit.hpp"
-
 #include "entity.hpp"
+#include "inherit.hpp"
 #include "resource.hpp"
 #include "world.hpp"
 
@@ -1456,8 +1455,8 @@ namespace sc::ecs {
   public:
     // Looks up the columns once, for a run of the system and not per entity.
     explicit Inherited(const World &world) :
-        m_world(&world), m_values(world.template findColumn<Value>()), m_links(world.template findColumn<InheritsFrom>()) {
-    }
+        m_world(&world), m_values(world.template findColumn<Value>()),
+        m_links(world.template findColumn<InheritsFrom>()) {}
 
     // Null if neither the entity nor a prefab on its way has it, or the entity or
     // that prefab is gone.
