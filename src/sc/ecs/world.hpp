@@ -676,7 +676,7 @@ namespace sc::ecs {
       // CommittedStart.
       auto *const start = static_cast<std::byte *>(m_table);
       m_farColumns = {reinterpret_cast<std::atomic<internal::ColumnBase *> *>(start), FAR_COMPONENT_TYPES};
-      m_columnList = {reinterpret_cast<internal::ColumnBase **>(start + FAR_BYTES), internal::MAX_COMPONENT_TYPES};
+      m_columnList = {reinterpret_cast<internal::ColumnBase **>(start + FAR_BYTES), 2 * internal::MAX_COMPONENT_TYPES};
       m_setAreas = {reinterpret_cast<std::atomic<uint32_t> *>(start + FAR_BYTES + LIST_BYTES),
                     internal::MAX_COMPONENT_SETS};
     }
@@ -1404,6 +1404,27 @@ namespace sc::ecs {
       return static_cast<const ColumnOf<Component> *>(slotOf<Component>().load(std::memory_order_acquire));
     }
 
+    // A column of its own, which no type leads to: only what it returns does, see
+    // registerComponent. Goes with the world as every column does.
+    template<typename Type, typename... Layout>
+    [[nodiscard]] internal::Column<Type> &addRuntimeColumn(const Layout &...layout) {
+      const std::scoped_lock lock{m_columnMutex};
+      const size_t count = m_columnCount.load(std::memory_order_relaxed);
+      // The list has twice the room, so that the columns of types, which stop at their
+      // limit in componentIndex, need not look: these stop where the first half ends.
+      if (count >= internal::MAX_COMPONENT_TYPES) {
+        throw std::length_error("sc::ecs: more columns than MAX_COMPONENT_TYPES");
+      }
+      m_listCommitted.reach(reinterpret_cast<std::byte *>(m_columnList.data()),
+                            (count + 1) * sizeof(internal::ColumnBase *));
+      std::unique_ptr<internal::Column<Type>> owned{new internal::Column<Type>{m_pages, layout...}};
+      m_columnPages.push_back(owned->headerPages());
+      auto *const made = owned.release();
+      m_columnList[count] = made;
+      m_columnCount.store(count + 1, std::memory_order_release);
+      return *made;
+    }
+
     // A value the world has once, not per entity, such as the time of the
     // frame or the input: made from the arguments, or assigned if the world
     // has one already, which stays where it is. Systems take it as Global<T>,
@@ -2030,7 +2051,7 @@ namespace sc::ecs {
     static_assert(sizeof(std::atomic<internal::ColumnBase *>) == sizeof(internal::ColumnBase *));
     static constexpr size_t FAR_COMPONENT_TYPES = internal::MAX_COMPONENT_TYPES - internal::NEAR_COMPONENT_TYPES;
     static constexpr size_t FAR_BYTES = sizeof(internal::ColumnBase *) * FAR_COMPONENT_TYPES;
-    static constexpr size_t LIST_BYTES = sizeof(internal::ColumnBase *) * internal::MAX_COMPONENT_TYPES;
+    static constexpr size_t LIST_BYTES = sizeof(internal::ColumnBase *) * 2 * internal::MAX_COMPONENT_TYPES;
     static constexpr size_t SETS_BYTES = sizeof(std::atomic<uint32_t>) * internal::MAX_COMPONENT_SETS;
     static constexpr size_t TABLE_BYTES = FAR_BYTES + LIST_BYTES + SETS_BYTES;
     // No word of a kill page yet, for destroyQuietly: past every index / 64.

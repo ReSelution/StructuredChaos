@@ -28,6 +28,7 @@ test_ecs = executable(
     'ecs/test_inherit.cpp',
     'ecs/test_prefab.cpp',
     'ecs/test_resource.cpp',
+    'ecs/test_runtime.cpp',
     'ecs/test_save.cpp',
     'ecs/test_relation.cpp',
     'ecs/test_scheduler.cpp',

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <new>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <type_traits>
@@ -21,6 +22,7 @@
 
 #include "sc/memory/range_cache.hpp"
 #include "sc/memory/virtual_memory.hpp"
+#include "sc/util/macros.hpp"
 
 #include "entity.hpp"
 
@@ -114,14 +116,115 @@ namespace sc::ecs::internal {
   // has, as a power of two: enough for memory::HUGE_PAGE_SIZE, so that huge
   // pages fit into it, and at least 16 pages, so that a column has at most
   // 65 536 chunks.
-  template<size_t ComponentBytes>
-  constexpr unsigned chunkBits() noexcept {
+  constexpr unsigned chunkBits(size_t componentBytes) noexcept {
     unsigned bits = PAGE_BITS + 4;
-    while ((size_t{1} << bits) < INDEX_LIMIT && ComponentBytes * (size_t{1} << bits) < memory::HUGE_PAGE_SIZE) {
+    while ((size_t{1} << bits) < INDEX_LIMIT && componentBytes * (size_t{1} << bits) < memory::HUGE_PAGE_SIZE) {
       ++bits;
     }
     return bits;
   }
+
+  // What a column of a type knows of its sizes: nothing it has to keep, only constants,
+  // so that using them is what it would be without this. See ColumnLayout<RuntimeValue>
+  // for one that is told when it runs.
+  template<typename T>
+  struct ColumnLayout {
+    static constexpr bool RUNTIME = false;
+    static constexpr bool LAYOUT_HAS_VALUE = !std::is_empty_v<T>;
+    static constexpr size_t VALUE_BYTES = sizeof(T);
+    static constexpr size_t VALUE_ALIGN = alignof(T);
+    static constexpr unsigned CHUNK_BITS = chunkBits(sizeof(T));
+    static constexpr uint32_t CHUNK_SIZE = uint32_t{1} << CHUNK_BITS;
+    static constexpr uint32_t CHUNK_PAGES = CHUNK_SIZE >> PAGE_BITS;
+    // The last one is short of the last page, as the last block of headers.
+    static constexpr size_t CHUNK_COUNT = LAYOUT_HAS_VALUE ? (size_t{INDEX_LIMIT} + CHUNK_SIZE - 1) >> CHUNK_BITS : 0;
+    // What the table of chunks has room for.
+    static constexpr size_t MAX_CHUNK_COUNT = CHUNK_COUNT;
+    // The values of a page are a whole number of memory::OS_PAGE_SIZE, so a
+    // page gets and gives back its memory without touching its neighbours.
+    // Where the pages of the OS are larger and a small component makes the
+    // two share one, the shared ones stay with the column: memory::decommit
+    // only gives back what belongs to the page alone.
+    static constexpr size_t PAGE_BYTES = sizeof(T) * PAGE_SIZE;
+    static_assert(!LAYOUT_HAS_VALUE || PAGE_BYTES % memory::OS_PAGE_SIZE == 0);
+    static constexpr size_t CHUNK_BYTES = PAGE_BYTES * CHUNK_PAGES;
+    // With room to move the values to where a huge page may start.
+    static constexpr size_t CHUNK_RESERVED_BYTES = CHUNK_BYTES + memory::HUGE_PAGE_SIZE;
+    // The OS may hand the values out in huge pages, each of which holds
+    // several pages of the column or a part of one. A chunk starts at a huge
+    // page; its last one may be cut short where the chunk is not a whole
+    // number of them.
+    static constexpr size_t CHUNK_REGIONS = (CHUNK_BYTES + memory::HUGE_PAGE_SIZE - 1) / memory::HUGE_PAGE_SIZE;
+    using Regions = std::array<std::atomic<uint32_t>, CHUNK_REGIONS>;
+    // How many emptied pages keep their memory at most: 4, fewer where that
+    // would be more than SPARE_BYTES, but at least one. A component without
+    // members has no memory to keep.
+    static constexpr size_t SPARE_PAGES =
+        LAYOUT_HAS_VALUE ? std::clamp<size_t>(SPARE_BYTES / (sizeof(T) * PAGE_SIZE), 1, 4) : 0;
+    // The room for them.
+    static constexpr size_t SPARE_ROOM = SPARE_PAGES;
+  };
+
+  // The value of a column whose component only is known when the program runs: bytes,
+  // of a size the column keeps. Never made as this type, only pointed at.
+  struct RuntimeValue {
+    std::byte first;
+  };
+
+  // What such a value is. Without functions it is bytes.
+  struct RuntimeValueFunctions {
+    void (*construct)(void *to) = nullptr;
+    void (*destroy)(void *value) noexcept = nullptr;
+    void (*copy)(void *to, const void *from) = nullptr;
+    void (*move)(void *to, void *from) noexcept = nullptr;
+  };
+
+  // The largest such value: a chunk has at least 16 pages of it, 64 GiB of addresses.
+  inline constexpr size_t MAX_RUNTIME_VALUE_BYTES = size_t{1} << 20;
+  static_assert(PAGE_SIZE % memory::OS_PAGE_SIZE == 0, "the values of a page of any size are whole pages of the OS");
+
+  // The same as ColumnLayout, as members: every use is a load here, which is what a
+  // column of a type does not pay for.
+  template<>
+  struct ColumnLayout<RuntimeValue> {
+    static constexpr bool RUNTIME = true;
+    static constexpr bool LAYOUT_HAS_VALUE = true;
+    // chunkBits gives at least PAGE_BITS + 4.
+    static constexpr size_t MAX_CHUNK_COUNT =
+        (size_t{INDEX_LIMIT} + (size_t{1} << (PAGE_BITS + 4)) - 1) >> (PAGE_BITS + 4);
+    static constexpr size_t SPARE_ROOM = 4;
+
+    // Has its memory from the chunk it belongs to, see makeChunk.
+    struct Regions {
+      std::atomic<uint32_t> *states;
+      [[nodiscard]] std::atomic<uint32_t> &operator[](size_t region) const noexcept { return states[region]; }
+    };
+
+    // Its alignment a power of two up to memory::OS_PAGE_SIZE, the size a multiple of
+    // it, not 0, and up to MAX_RUNTIME_VALUE_BYTES.
+    ColumnLayout(size_t bytes, size_t align, const RuntimeValueFunctions &functions) noexcept :
+        VALUE_BYTES(bytes), VALUE_ALIGN(align), CHUNK_BITS(chunkBits(bytes)), CHUNK_SIZE(uint32_t{1} << CHUNK_BITS),
+        CHUNK_PAGES(CHUNK_SIZE >> PAGE_BITS), CHUNK_COUNT((size_t{INDEX_LIMIT} + CHUNK_SIZE - 1) >> CHUNK_BITS),
+        PAGE_BYTES(bytes * PAGE_SIZE), CHUNK_BYTES(PAGE_BYTES * CHUNK_PAGES),
+        CHUNK_RESERVED_BYTES(CHUNK_BYTES + memory::HUGE_PAGE_SIZE),
+        CHUNK_REGIONS((CHUNK_BYTES + memory::HUGE_PAGE_SIZE - 1) / memory::HUGE_PAGE_SIZE),
+        SPARE_PAGES(std::clamp<size_t>(SPARE_BYTES / PAGE_BYTES, 1, SPARE_ROOM)), m_functions(functions) {}
+
+    // NOLINTBEGIN(readability-identifier-naming): named as the constants they stand for
+    size_t VALUE_BYTES;
+    size_t VALUE_ALIGN;
+    unsigned CHUNK_BITS;
+    uint32_t CHUNK_SIZE;
+    uint32_t CHUNK_PAGES;
+    size_t CHUNK_COUNT;
+    size_t PAGE_BYTES;
+    size_t CHUNK_BYTES;
+    size_t CHUNK_RESERVED_BYTES;
+    size_t CHUNK_REGIONS;
+    size_t SPARE_PAGES;
+    // NOLINTEND(readability-identifier-naming)
+    RuntimeValueFunctions m_functions;
+  };
 
   // The entities of one page that a destroy of many takes away: a bit in
   // words for every one of them, and a bit in touched for every word that
@@ -388,8 +491,26 @@ namespace sc::ecs::internal {
   // emplaceOrReplace and erase, in any mix: one of them does it and the
   // others are told that they did not. An index has the component from when it is made in full until
   // just before it is destroyed, for every thread that asks.
+  //
+  // The sizes are what ColumnLayout says. For a type those are constants and it is an
+  // empty base, so nothing here costs a column of a type anything: everything that is
+  // different for RuntimeValue is an if constexpr.
   template<typename T>
-  class Column final : public ColumnBase {
+  // NOLINTNEXTLINE(misc-multiple-inheritance): only sizes, to be constants for a type
+  class Column final : public ColumnBase, private ColumnLayout<T> {
+    using Layout = ColumnLayout<T>;
+    using Layout::CHUNK_BITS;
+    using Layout::CHUNK_BYTES;
+    using Layout::CHUNK_COUNT;
+    using Layout::CHUNK_PAGES;
+    using Layout::CHUNK_REGIONS;
+    using Layout::CHUNK_RESERVED_BYTES;
+    using Layout::MAX_CHUNK_COUNT;
+    using Layout::PAGE_BYTES;
+    using Layout::RUNTIME;
+    using Layout::SPARE_ROOM;
+    using Layout::VALUE_ALIGN;
+    using Layout::VALUE_BYTES;
     static_assert(std::is_nothrow_destructible_v<T>, "a component is destroyed where nothing may be thrown");
     static_assert(!std::is_const_v<T> && !std::is_reference_v<T>);
     static_assert(alignof(T) <= memory::OS_PAGE_SIZE);
@@ -416,11 +537,13 @@ namespace sc::ecs::internal {
     };
 
   public:
+    using Layout::CHUNK_SIZE;
+    using Layout::SPARE_PAGES;
     // A component without members has no instances, only the bits.
     static constexpr bool HAS_VALUE = !std::is_empty_v<T>;
     // Whether a component has something to do at its end, like giving back
     // the memory of a std::string. One that has not is just left behind.
-    static constexpr bool DESTROYS = HAS_VALUE && !std::is_trivially_destructible_v<T>;
+    static constexpr bool DESTROYS = HAS_VALUE && (RUNTIME || !std::is_trivially_destructible_v<T>);
     // A page that has components, or nothing.
     struct Page {
       // Which entities of the page have the component. Null for no page.
@@ -437,12 +560,13 @@ namespace sc::ecs::internal {
     // A rare component gets small pages whatever the world asks for. Has no
     // memory of its own until a component is added, only the addresses of
     // its headers. Only made with new, see operator new.
-    explicit Column(Pages pages = Pages::Huge) :
+    explicit Column(Pages pages = Pages::Huge, const Layout &layout = Layout{}) :
+        Layout(layout),
         m_hugePages(!rareComponent<T> &&
-                    (pages == Pages::Huge || (pages == Pages::Auto && sizeof(T) >= HUGE_PAGE_COMPONENT_BYTES))),
-        m_grows(!rareComponent<T> && pages == Pages::Auto && sizeof(T) < HUGE_PAGE_COMPONENT_BYTES) {
+                    (pages == Pages::Huge || (pages == Pages::Auto && VALUE_BYTES >= HUGE_PAGE_COMPONENT_BYTES))),
+        m_grows(!rareComponent<T> && pages == Pages::Auto && VALUE_BYTES < HUGE_PAGE_COMPONENT_BYTES) {
       // Windows commits nothing for no bytes, it fails.
-      if constexpr (CHUNK_COUNT != 0) {
+      if constexpr (HAS_VALUE) {
         memory::commit(m_chunkBytes, sizeof(m_chunkBytes));
       }
       for (std::atomic<uint32_t> &spare: m_spares) {
@@ -471,7 +595,12 @@ namespace sc::ecs::internal {
               T *const values = valuesOf(number);
               for (uint32_t at = 0; at < PAGE_WORDS; ++at) {
                 for (uint64_t mask = header.mask[at].load(std::memory_order_relaxed); mask != 0; mask &= mask - 1) {
-                  std::destroy_at(values + (at * 64) + static_cast<uint32_t>(std::countr_zero(mask)));
+                  if constexpr (RUNTIME) {
+                    destroyValue(
+                        valueAt((number << PAGE_BITS) + (at * 64) + static_cast<uint32_t>(std::countr_zero(mask))));
+                  } else {
+                    std::destroy_at(values + (at * 64) + static_cast<uint32_t>(std::countr_zero(mask)));
+                  }
                 }
               }
             }
@@ -482,6 +611,9 @@ namespace sc::ecs::internal {
       // for those it got.
       for (size_t chunk = 0, left = chunks(); left != 0 && chunk < CHUNK_COUNT; ++chunk) {
         if (void *const reserved = chunkTable()[chunk].memory; reserved != nullptr) {
+          if constexpr (RUNTIME) {
+            delete[] chunkTable()[chunk].regions.states;
+          }
           memory::rangeCache().release(reserved, CHUNK_RESERVED_BYTES);
           --left;
         }
@@ -594,7 +726,11 @@ namespace sc::ecs::internal {
       occupy(header, number, slot, 1);
       if constexpr (HAS_VALUE) {
         try {
-          ::new (static_cast<void *>(valueAt(index))) T{std::forward<Args>(args)...};
+          if constexpr (RUNTIME) {
+            makeValue(valueAt(index), args...);
+          } else {
+            ::new (static_cast<void *>(valueAt(index))) T{std::forward<Args>(args)...};
+          }
         } catch (...) {
           forsake(header, number, 1);
           throw;
@@ -639,7 +775,11 @@ namespace sc::ecs::internal {
         occupy(header, number, slot, 1);
         if constexpr (HAS_VALUE) {
           try {
-            ::new (static_cast<void *>(valueAt(index))) T{std::forward<Args>(args)...};
+            if constexpr (RUNTIME) {
+              makeValue(valueAt(index), args...);
+            } else {
+              ::new (static_cast<void *>(valueAt(index))) T{std::forward<Args>(args)...};
+            }
           } catch (...) {
             forsake(header, number, 1);
             throw;
@@ -731,7 +871,11 @@ namespace sc::ecs::internal {
           occupy(header, number, slot, 1);
           if constexpr (HAS_VALUE) {
             try {
-              ::new (static_cast<void *>(valueAt(index))) T{std::forward<Args>(args)...};
+              if constexpr (RUNTIME) {
+                makeValue(valueAt(index), args...);
+              } else {
+                ::new (static_cast<void *>(valueAt(index))) T{std::forward<Args>(args)...};
+              }
             } catch (...) {
               forsake(header, number, 1);
               throw;
@@ -802,7 +946,7 @@ namespace sc::ecs::internal {
     // moved over afterwards.
     void expect(size_t count) {
       if constexpr (HAS_VALUE) {
-        if (m_grows && !hugePages() && (pages() * PAGE_BYTES) + (count * sizeof(T)) >= HUGE_PAGE_COLUMN_BYTES) {
+        if (m_grows && !hugePages() && (pages() * PAGE_BYTES) + (count * VALUE_BYTES) >= HUGE_PAGE_COLUMN_BYTES) {
           moveToHugePages();
         }
       }
@@ -1081,7 +1225,7 @@ namespace sc::ecs::internal {
       if (removed) {
         callHooks(m_hooks->removed, entity, valueOf(index), &making, bit);
         if constexpr (DESTROYS) {
-          std::destroy_at(valueAt(index));
+          destroyValue(valueAt(index));
         }
       }
       making.fetch_and(~bit, std::memory_order_release);
@@ -1113,7 +1257,7 @@ namespace sc::ecs::internal {
         const bool removed = (header.mask[slot / 64].fetch_and(~bit, std::memory_order_acq_rel) & bit) != 0;
         if (removed) {
           // Before the page may give its memory back.
-          std::destroy_at(valueAt(index));
+          destroyValue(valueAt(index));
         }
         making.fetch_and(~bit, std::memory_order_release);
         if (!removed) {
@@ -1144,7 +1288,9 @@ namespace sc::ecs::internal {
       if (has(*header, slot)) {
         return false;
       }
-      if constexpr (HAS_VALUE) {
+      if constexpr (RUNTIME) {
+        makeValue(valueAt(index), args...);
+      } else if constexpr (HAS_VALUE) {
         ::new (static_cast<void *>(valueAt(index))) T{std::forward<Args>(args)...};
       }
       std::atomic<uint64_t> &word = header->mask[slot / 64];
@@ -1283,7 +1429,11 @@ namespace sc::ecs::internal {
       if (!contains(index)) {
         return;
       }
-      if constexpr (HAS_VALUE && std::is_move_constructible_v<T>) {
+      if constexpr (RUNTIME) {
+        void *const at = stash.allocate(VALUE_BYTES, VALUE_ALIGN);
+        moveValue(at, valueAt(index));
+        stash.add(entity, *this, at);
+      } else if constexpr (HAS_VALUE && std::is_move_constructible_v<T>) {
         void *const at = stash.allocate(sizeof(T), alignof(T));
         ::new (at) T(std::move(*valueAt(index)));
         stash.add(entity, *this, at);
@@ -1300,7 +1450,7 @@ namespace sc::ecs::internal {
 
     void dropStashed(void *value) noexcept override {
       if constexpr (HAS_VALUE) {
-        std::destroy_at(static_cast<T *>(value));
+        destroyValue(static_cast<T *>(value));
       }
     }
 
@@ -1358,7 +1508,7 @@ namespace sc::ecs::internal {
       }
       if constexpr (DESTROYS) {
         // Before the page may give its memory back.
-        std::destroy_at(valueAt(index));
+        destroyValue(valueAt(index));
       }
       forsake(header, number, 1);
       return true;
@@ -1386,7 +1536,7 @@ namespace sc::ecs::internal {
       word.store(word.load(std::memory_order_relaxed) & ~(uint64_t{1} << (slot % 64)), std::memory_order_relaxed);
       if constexpr (DESTROYS) {
         // Before the page may give its memory back.
-        std::destroy_at(valueAt(index));
+        destroyValue(valueAt(index));
       }
       const uint32_t left = header.count.load(std::memory_order_relaxed) - 1;
       header.count.store(left, std::memory_order_relaxed);
@@ -1437,7 +1587,7 @@ namespace sc::ecs::internal {
           if constexpr (DESTROYS) {
             const uint32_t first = (kill.number << PAGE_BITS) + (word * 64);
             for (uint64_t bits = gone; bits != 0; bits &= bits - 1) {
-              std::destroy_at(valueAt(first + static_cast<uint32_t>(std::countr_zero(bits))));
+              destroyValue(valueAt(first + static_cast<uint32_t>(std::countr_zero(bits))));
             }
           }
           if (gone == mask) {
@@ -1524,22 +1674,8 @@ namespace sc::ecs::internal {
     // The headers come in blocks of this many pages.
     static constexpr uint32_t HEADER_BLOCK_PAGES = ColumnPages::BLOCK_PAGES;
     // The values are reserved in chunks of this many indices.
-    static constexpr uint32_t CHUNK_SIZE = uint32_t{1} << chunkBits<sizeof(T)>();
-    // How many emptied pages keep their memory at most: 4, fewer where that
-    // would be more than SPARE_BYTES, but at least one. A component without
-    // members has no memory to keep.
-    static constexpr size_t SPARE_PAGES =
-        HAS_VALUE ? std::clamp<size_t>(SPARE_BYTES / (sizeof(T) * PAGE_SIZE), 1, 4) : 0;
 
   private:
-    // The values of a page are a whole number of memory::OS_PAGE_SIZE, so a
-    // page gets and gives back its memory without touching its neighbours.
-    // Where the pages of the OS are larger and a small component makes the
-    // two share one, the shared ones stay with the column: memory::decommit
-    // only gives back what belongs to the page alone.
-    static constexpr size_t PAGE_BYTES = sizeof(T) * PAGE_SIZE;
-    static_assert(!HAS_VALUE || PAGE_BYTES % memory::OS_PAGE_SIZE == 0);
-
     // The last block is short of a page: INDEX_LIMIT leaves the last page
     // out.
     static constexpr size_t HEADER_BLOCK_COUNT = (PAGE_COUNT + HEADER_BLOCK_PAGES - 1) / HEADER_BLOCK_PAGES;
@@ -1552,19 +1688,6 @@ namespace sc::ecs::internal {
     // A block gets its memory without touching its neighbours.
     static_assert(HEADER_BLOCK_BYTES % memory::OS_PAGE_SIZE == 0);
 
-    static constexpr unsigned CHUNK_BITS = chunkBits<sizeof(T)>();
-    static constexpr uint32_t CHUNK_PAGES = CHUNK_SIZE >> PAGE_BITS;
-    // The last one is short of the last page, as the last block of headers.
-    static constexpr size_t CHUNK_COUNT = HAS_VALUE ? (size_t{INDEX_LIMIT} + CHUNK_SIZE - 1) >> CHUNK_BITS : 0;
-    static constexpr size_t CHUNK_BYTES = PAGE_BYTES * CHUNK_PAGES;
-    // With room to move the values to where a huge page may start.
-    static constexpr size_t CHUNK_RESERVED_BYTES = CHUNK_BYTES + memory::HUGE_PAGE_SIZE;
-
-    // The OS may hand the values out in huge pages, each of which holds
-    // several pages of the column or a part of one. A chunk starts at a huge
-    // page; its last one may be cut short where the chunk is not a whole
-    // number of them.
-    static constexpr size_t CHUNK_REGIONS = (CHUNK_BYTES + memory::HUGE_PAGE_SIZE - 1) / memory::HUGE_PAGE_SIZE;
     // What Chunk::regions says about a huge page.
     static constexpr uint32_t UNTOUCHED = 0;
     static constexpr uint32_t STARTING = 1;
@@ -1581,11 +1704,11 @@ namespace sc::ecs::internal {
       // Whether memory::rangeCache kept that range, see startPage.
       bool kept;
       // Whether the first access to each of its huge pages was made.
-      std::array<std::atomic<uint32_t>, CHUNK_REGIONS> regions;
+      Layout::Regions regions;
     };
     // At least a byte: a column of a component without members has no
     // chunks.
-    static constexpr size_t CHUNK_TABLE_BYTES = std::max<size_t>(CHUNK_COUNT * sizeof(Chunk), 1);
+    static constexpr size_t CHUNK_TABLE_BYTES = std::max<size_t>(MAX_CHUNK_COUNT * sizeof(Chunk), 1);
 
     [[nodiscard]] static uint32_t countBits(std::span<const uint64_t, PAGE_WORDS> mask) noexcept {
       uint32_t count = 0;
@@ -1699,7 +1822,59 @@ namespace sc::ecs::internal {
     // reserved. Relaxed: a thread that may touch the component has seen the
     // page get its memory, and with it the chunk.
     [[nodiscard]] T *valueAt(uint32_t index) const noexcept {
-      return chunkTable()[index >> CHUNK_BITS].values.load(std::memory_order_relaxed) + (index & (CHUNK_SIZE - 1));
+      if constexpr (RUNTIME) {
+        return reinterpret_cast<T *>(
+            reinterpret_cast<std::byte *>(chunkTable()[index >> CHUNK_BITS].values.load(std::memory_order_relaxed)) +
+            (size_t{index & (CHUNK_SIZE - 1)} * VALUE_BYTES));
+      } else {
+        return chunkTable()[index >> CHUNK_BITS].values.load(std::memory_order_relaxed) + (index & (CHUNK_SIZE - 1));
+      }
+    }
+
+    // Ends a value. Force inlined: a column of a type is to have the std::destroy_at it
+    // had here, whatever the compiler thinks of one call more.
+    SC_FORCE_INLINE void destroyValue(T *value) const noexcept {
+      if constexpr (RUNTIME) {
+        if (this->m_functions.destroy != nullptr) {
+          this->m_functions.destroy(value);
+        }
+      } else {
+        std::destroy_at(value);
+      }
+    }
+
+    // A value in memory that has none: a copy of what from points at if it is given.
+    void makeValue(T *to, const void *from = nullptr) const
+      requires(RUNTIME)
+    {
+      const RuntimeValueFunctions &functions = this->m_functions;
+      if (from == nullptr) {
+        if (functions.construct != nullptr) {
+          functions.construct(to);
+        } else {
+          std::memset(static_cast<void *>(to), 0, VALUE_BYTES);
+        }
+      } else if (functions.copy != nullptr) {
+        functions.copy(to, from);
+      } else if (functions.destroy == nullptr && functions.move == nullptr && functions.construct == nullptr) {
+        std::memcpy(static_cast<void *>(to), from, VALUE_BYTES);
+      } else {
+        throw std::logic_error("sc::ecs: a runtime component without copy made from another");
+      }
+    }
+
+    // A value in memory that has none, from one that stays to be ended.
+    void moveValue(void *to, T *from) const noexcept
+      requires(RUNTIME)
+    {
+      const RuntimeValueFunctions &functions = this->m_functions;
+      if (functions.move != nullptr) {
+        functions.move(to, from);
+      } else if (functions.copy != nullptr) {
+        functions.copy(to, from);
+      } else {
+        std::memcpy(to, static_cast<const void *>(from), VALUE_BYTES);
+      }
     }
 
     // The values of a page, null for a component without members and for a
@@ -1707,7 +1882,13 @@ namespace sc::ecs::internal {
     [[nodiscard]] T *valuesOf(uint32_t number) const noexcept {
       if constexpr (HAS_VALUE) {
         T *const values = chunkTable()[number / CHUNK_PAGES].values.load(std::memory_order_relaxed);
-        return values != nullptr ? values + (size_t{number % CHUNK_PAGES} << PAGE_BITS) : nullptr;
+        if constexpr (RUNTIME) {
+          return values != nullptr ? reinterpret_cast<T *>(reinterpret_cast<std::byte *>(values) +
+                                                           (size_t{number % CHUNK_PAGES} * PAGE_BYTES))
+                                   : nullptr;
+        } else {
+          return values != nullptr ? values + (size_t{number % CHUNK_PAGES} << PAGE_BITS) : nullptr;
+        }
       } else {
         return nullptr;
       }
@@ -1729,6 +1910,10 @@ namespace sc::ecs::internal {
       values = slot.load(std::memory_order_relaxed);
       if (values != nullptr) {
         return values;
+      }
+      if constexpr (RUNTIME) {
+        // All UNTOUCHED. Goes with the chunk, in the destructor.
+        chunkTable()[chunk].regions.states = new std::atomic<uint32_t>[CHUNK_REGIONS]();
       }
       bool kept = false;
       void *const reserved = memory::rangeCache().reserve(CHUNK_RESERVED_BYTES, kept);
@@ -1940,7 +2125,7 @@ namespace sc::ecs::internal {
       // Within the chunk, as offset.
       const size_t firstRegion = offset / memory::HUGE_PAGE_SIZE;
       const size_t lastRegion = (offset + PAGE_BYTES - 1) / memory::HUGE_PAGE_SIZE;
-      std::array<std::atomic<uint32_t>, CHUNK_REGIONS> &regions = chunkTable()[chunk].regions;
+      typename Layout::Regions &regions = chunkTable()[chunk].regions;
 
       if (!hugePages()) {
         if (m_grows && (pages() + 1) * PAGE_BYTES >= HUGE_PAGE_COLUMN_BYTES) {
@@ -1951,9 +2136,9 @@ namespace sc::ecs::internal {
           for (size_t region = firstRegion; region <= lastRegion; ++region) {
             regions[region].store(STARTED, std::memory_order_release);
           }
-          const size_t bytes = size_t{count} * sizeof(T);
+          const size_t bytes = size_t{count} * VALUE_BYTES;
           if (!vacated && !chunkTable()[chunk].kept && bytes > memory::OS_PAGE_SIZE) {
-            memory::populate(first + (size_t{slot} * sizeof(T)), bytes);
+            memory::populate(first + (size_t{slot} * VALUE_BYTES), bytes);
           }
           return;
         }
@@ -2089,7 +2274,7 @@ namespace sc::ecs::internal {
     std::atomic<size_t> m_pages{0};
     // The emptied pages that keep their memory, NO_PAGE for an empty place;
     // the next one takes the place m_nextSpare points to.
-    std::array<std::atomic<uint32_t>, SPARE_PAGES> m_spares;
+    std::array<std::atomic<uint32_t>, SPARE_ROOM> m_spares;
     std::atomic<uint32_t> m_nextSpare{0};
     // Last, and left as the OS gives them, all zero; see operator new. What
     // the column keeps of every chunk, see Chunk. Filled with zeros by the
